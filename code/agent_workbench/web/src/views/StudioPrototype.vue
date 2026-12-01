@@ -383,7 +383,8 @@ function resetCanvas() {
           ><component :is="item.icon" :size="14" /><span>{{ item.title }}</span></RouterLink
         >
       </nav>
-      <span class="studio-prototype-label">三种模式已启用</span><RouterLink to="/" class="studio-home">返回工作台</RouterLink>
+      <RouterLink to="/practice" class="studio-practice">知识练习</RouterLink>
+      <RouterLink to="/" class="studio-home">返回工作台</RouterLink>
     </header>
     <div class="studio-context">
       <div>
@@ -676,3 +677,8 @@ function resetCanvas() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.studio-practice { font-size: 13px; font-weight: 600; white-space: nowrap; color: var(--st-accent, #405976); }
+@media (max-width: 800px) { .studio-practice { margin-left: auto; } }
+</style>

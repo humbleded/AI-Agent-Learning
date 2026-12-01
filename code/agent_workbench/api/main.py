@@ -61,8 +61,19 @@ def error_response(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
+practice = load_module("workbench_practice", Path(__file__).with_name("practice.py"))
+app.include_router(practice.router_for(lambda: knowledge_core()))
+
+
+@app.exception_handler(practice.PracticeError)
+async def practice_error(request, exc):
+    return error_response(exc.status, exc.code, exc.message)
+
+
 @app.exception_handler(RequestValidationError)
 async def invalid_input(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if request.url.path.startswith("/api/practice"):
+        return error_response(422, "INVALID_INPUT", "请检查练习输入。主题限 1–160 字，作答限 1–4000 字。")
     if request.url.path.startswith("/api/knowledge"):
         return error_response(422, "INVALID_INPUT", "请提供 1–1000 字的问题；当前接口只接受 question。")
     return error_response(422, "INVALID_INPUT", "请使用页面提供的场景编号；当前接口只接受 preset_id。")

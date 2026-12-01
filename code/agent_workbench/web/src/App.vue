@@ -11,6 +11,7 @@ import {
   Palette,
   Search,
   PanelsTopLeft,
+  ListChecks,
 } from "@lucide/vue";
 import { getJson, type Health } from "./lib/api";
 const route = useRoute();
@@ -20,6 +21,7 @@ const refreshing = ref(false);
 const sections = [
   { path: "/", title: "工作台概览", icon: LayoutDashboard },
   { path: "/studio", title: "我的知识库", icon: Search },
+  { path: "/practice", title: "知识练习", icon: ListChecks },
   { path: "/documents", title: "工程文档", icon: LibraryBig },
   { path: "/incidents", title: "故障诊断", icon: Activity },
   { path: "/roadmap", title: "接下来的能力", icon: Route },

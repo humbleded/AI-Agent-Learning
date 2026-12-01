@@ -2,6 +2,7 @@
 !agent_workbench/
 !agent_workbench/api/
 !agent_workbench/api/main.py
+!agent_workbench/api/practice.py
 !agent_workbench/api/requirements.txt
 !stage6/
 !stage6/engineering_docs_rag/

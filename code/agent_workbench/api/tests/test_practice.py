@@ -1,0 +1,176 @@
+"""保护自由练习的 HTTP 流程。检索读取临时笔记，仅将模型替换为固定回复。"""
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from fastapi.testclient import TestClient
+import pytest
+
+
+spec = importlib.util.spec_from_file_location("workbench_practice_api", Path(__file__).resolve().parents[1] / "main.py")
+api = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(api)
+client = TestClient(api.app)
+QUOTE = "先检索笔记原文，再依据原文回答。"
+OPEN = {"source": 1, "line": 2, "prompt": "怎样确认回答有原文依据？", "rubric": "先看检索片段，再核对回答。"}
+CHOICE = {
+    **OPEN, "kind": "choice", "options": ["查看时间", "核对原文", "统计字数", "检查格式"],
+    "correct_index": 1, "option_explanations": ["时间只说明先后。", "可以确认内容是否有依据。", "字数只说明长度。", "格式不能说明内容有依据。"],
+}
+
+
+def reply(data, finish="stop"):
+    return SimpleNamespace(content=json.dumps(data, ensure_ascii=False), response_metadata={"finish_reason": finish})
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch):
+    core = api.knowledge_core()
+    monkeypatch.setattr(core, "VAULT_ROOT", tmp_path)
+    material = "# 笔记示例\n首先确认你的问题。\n" + QUOTE
+    for scope, filename, body in [("02-Concepts", "检索", material), ("08-Memory", "私人偏好", "private-only-topic")]:
+        folder = tmp_path / scope
+        folder.mkdir()
+        (folder / f"{filename}.md").write_text(body, encoding="utf-8")
+    model = Mock()
+    model.bind.return_value = model
+    monkeypatch.setattr(core, "create_model", lambda: model)
+    return model
+
+
+def question(mode, **extra):
+    return client.post("/api/practice/questions", json={"topic": "检索", "mode": mode, **extra})
+
+
+def submit(token, answer):
+    return client.post("/api/practice/answers", json={"question_token": token, "answer": answer})
+
+
+def assert_error(response, status, code):
+    assert response.status_code == status, response.text
+    assert response.json()["error"]["code"] == code
+
+
+@pytest.mark.parametrize(("answer", "verdict"), [("0", "incorrect"), ("1", "correct")])
+def test_choice_reveals_all_feedback_only_after_valid_first_submission(provider, answer, verdict):
+    provider.invoke.return_value = reply(CHOICE)
+    response = question("choice")
+    assert response.status_code == 200, response.text
+    item = response.json()
+    assert set(item) == {"kind", "question_token", "source_title", "prompt", "options"}
+    assert item["options"] == CHOICE["options"] and item["source_title"] == "检索"
+    assert QUOTE not in response.text
+    token = item["question_token"]
+    assert_error(submit(token, "4"), 422, "INVALID_INPUT")
+    marked = submit(token, answer)
+    assert marked.status_code == 200
+    feedback = marked.json()
+    assert feedback["verdict"] == verdict and feedback["correct_index"] == 1
+    assert feedback["option_explanations"] == CHOICE["option_explanations"]
+    assert feedback["feedback"] == CHOICE["rubric"]
+    assert feedback["source_quote"] == QUOTE
+    assert submit(token, answer).json() == feedback
+    assert_error(submit(token, "2"), 409, "PRACTICE_ANSWERED")
+    provider.invoke.assert_called_once()
+
+
+def test_rejects_invalid_requests_and_memory_only_topic_without_model(provider):
+    assert_error(question("bad-mode"), 422, "INVALID_INPUT")
+    assert_error(question("auto", answer_key="surprise"), 422, "INVALID_INPUT")
+    assert_error(submit("x" * 32, "0"), 422, "PRACTICE_EXPIRED")
+    assert_error(question("short", topic="private-only-topic"), 422, "PRACTICE_NO_EVIDENCE")
+    provider.invoke.assert_not_called()
+
+
+def test_note_title_retrieves_material_for_practice_instead_of_backlinks(provider):
+    folder = api.knowledge_core().VAULT_ROOT / "02-Concepts"
+    title = "受控重试与人工接管"
+    (folder / f"{title}.md").write_text("---\naliases: [有界重试]\n---\n# 说明\n" + QUOTE, encoding="utf-8")
+    for i in range(5):
+        (folder / f"案例{i}.md").write_text(f"# 相关链接\n\n- [[{title}|{title}]]", encoding="utf-8")
+    provider.invoke.return_value = reply({**OPEN, "kind": "short", "line": 1})
+    response = question("short", topic=title)
+    assert response.status_code == 200, response.text
+    data = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert data["sources"][0] == {"source": 1, "title": title, "lines": {"1": QUOTE}}
+
+
+def test_evidence_refusal_requested_mode_and_token_expiry(provider, monkeypatch):
+    provider.invoke.side_effect = [reply({"kind": "insufficient"}), reply({**OPEN, "kind": "short"}), reply(CHOICE)]
+    assert_error(question("auto"), 422, "PRACTICE_NO_EVIDENCE")
+    assert_error(question("choice"), 503, "PRACTICE_MODEL_FAILED")
+    token = question("choice").json()["question_token"]
+    expired = api.practice.monotonic() + 1801
+    monkeypatch.setattr(api.practice, "monotonic", lambda: expired)
+    assert_error(submit(token, "1"), 422, "PRACTICE_EXPIRED")
+
+
+@pytest.mark.parametrize("overrides", [
+    {"source": 2}, {"line": 0}, {"line": 3}, {"quote": "自行改写的资料"}, {"correct_index": 4}, {"options": ["甲", "乙", "丙", "丙"]},
+    {"option_explanations": ["只解释了一个"]}, {"kind": "short"}, {"prompt": "之前已出"},
+])
+def test_rejects_broken_drafts_and_exact_repeat(provider, overrides):
+    provider.invoke.return_value = reply({**CHOICE, **overrides})
+    assert_error(question("choice", previous_prompts=["之前已出"]), 503, "PRACTICE_MODEL_FAILED")
+
+
+@pytest.mark.parametrize("bad_reply", [
+    reply(CHOICE, finish="length"), reply(["invalid-shape"]),
+    SimpleNamespace(content="{", response_metadata={"finish_reason": "stop"}),
+    RuntimeError("private-provider-config"),
+])
+def test_incomplete_model_or_unavailable_configuration_returns_safe_error(provider, bad_reply):
+    provider.invoke.side_effect = [bad_reply]
+    response = question("auto")
+    assert_error(response, 503, "PRACTICE_MODEL_FAILED")
+    assert "private-provider-config" not in response.text
+
+
+def test_short_requires_original_answer_and_rejects_a_followup(provider):
+    invalid = {"verdict": "continue", "feedback": "继续", "next_prompt": "再想想？"}
+    valid = {"verdict": "partial", "feedback": "你已指出要看原文，还可以比对具体片段。", "next_prompt": None}
+    provider.invoke.side_effect = [reply({**OPEN, "kind": "short"}), reply(invalid), reply(valid)]
+    item = question("auto").json()
+    assert item["kind"] == "short" and item["options"] == []
+    token = item["question_token"]
+    assert_error(submit(token, "  "), 422, "INVALID_INPUT")
+    assert_error(submit(token, "查看原文"), 503, "PRACTICE_MODEL_FAILED")
+    final = submit(token, "查看原文").json()
+    assert final["verdict"] == "partial" and final["feedback"] == valid["feedback"]
+    assert final["source_quote"] == QUOTE
+    payload = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert payload["answer"] == "查看原文" and payload["source"]["quote"] == QUOTE
+
+
+def test_scenario_uses_actual_first_answer_and_clue_then_stops(provider):
+    observation = {"observation": "返回片段的时间是周一，最新笔记保存于周二。"}
+    extra_round = {"verdict": "continue", "feedback": "继续检查。", "next_prompt": "你还要查什么？"}
+    final = {"verdict": "correct", "feedback": "能区分检索时读到的版本和作答时使用的版本。", "next_prompt": None}
+    provider.invoke.side_effect = [reply({**OPEN, "kind": "scenario"}), reply(final), reply(observation),
+                                   reply(extra_round), reply(final)]
+    item = question("scenario").json()
+    first_token = item["question_token"]
+    first_answer = "我先检查检索片段。"
+    assert_error(submit(first_token, first_answer), 503, "PRACTICE_MODEL_FAILED")
+    first = submit(first_token, first_answer).json()
+    following_token = first["question_token"]
+    assert following_token != first_token and first["verdict"] == "continue"
+    assert first["feedback"] == "模拟观察：" + observation["observation"]
+    assert first["next_prompt"]
+    assert first["source_quote"] is None
+    first_payload = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert first_answer in first_payload.values()
+    assert "rubric" not in first_payload and OPEN["rubric"] not in str(first_payload)
+    assert submit(first_token, first_answer).json() == first
+    assert_error(submit(first_token, "换一个答案"), 409, "PRACTICE_ANSWERED")
+    final_answer = "重新核对片段与笔记的版本。"
+    assert_error(submit(following_token, final_answer), 503, "PRACTICE_MODEL_FAILED")
+    result = submit(following_token, final_answer).json()
+    assert result["verdict"] == "correct" and result["question_token"] is None and result["next_prompt"] is None
+    assert result["source_quote"] == QUOTE
+    payload = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert payload["answer"] == final_answer
+    assert payload["previous_turn"] == {"answer": first_answer, "feedback": first["feedback"], "next_prompt": first["next_prompt"]}

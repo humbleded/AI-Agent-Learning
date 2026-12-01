@@ -145,7 +145,13 @@ def tokenize(text: str) -> list[str]:
     return tokens or ["__empty__"]
 
 
-def build_index(stats: dict | None = None) -> BM25Retriever | None:
+def practice_body(text: str) -> str:
+    """仅用于出题：索引区和笔记属性里的主题名可命中，却无法支撑作答。"""
+    text = re.sub(r"\A---[^\S\n]*\n.*?\n---[^\S\n]*(?:\n|$)", "", text, count=1, flags=re.S)
+    return re.sub(r"(?m)^\s*[-*]\s+\[\[.*?\]\]\s*$", "", text).strip()
+
+
+def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM25Retriever | None:
     paths, skipped = scan_sources()
     if stats is None:
         stats = {}
@@ -160,11 +166,16 @@ def build_index(stats: dict | None = None) -> BM25Retriever | None:
             stats["read_failed_count"] += 1
             continue
         stats["read_count"] += 1
-        document.page_content = redact_paths(document.page_content)
+        body = practice_body(document.page_content) if for_practice else document.page_content
+        document.page_content = redact_paths(body)
         previous_count = len(chunks)
         for index, chunk in enumerate(splitter.split_documents([document])):
             if not chunk.page_content.strip():
                 continue
+            if for_practice:
+                if not any(line.strip() and not line.lstrip().startswith("#") for line in chunk.page_content.splitlines()):
+                    continue
+                chunk.page_content = f"{document.metadata['title']}\n{chunk.page_content}"
             if len(chunks) >= MAX_CHUNKS:
                 raise ValueError("knowledge_index_limit")
             chunk.metadata["chunk_id"] = f"{document.metadata['source_id']}:{index}"
@@ -259,19 +270,30 @@ def checked_answer(answer: str, sources: list[dict]) -> tuple[str, bool]:
     return redact_paths(answer.strip()), False
 
 
+def search_excerpts(retriever: BM25Retriever, query: str, *, prefer_note_title: bool = False) -> list[dict]:
+    if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+        raise ValueError("invalid_search_query")
+    query = redact_paths(query.strip())
+    query_tokens = set(tokenize(query)) - {"__empty__"}
+    results = retriever.invoke(query)
+    if prefer_note_title:
+        # 查询整张概念卡时，把该卡开头的定义与按正文相关性检出的片段一起交给出题者。
+        for doc in retriever.docs:
+            title = doc.metadata["title"].casefold()
+            if query.casefold() in (title, title.partition("(")[0].strip()):
+                results = [doc, *(item for item in results if item.metadata["chunk_id"] != doc.metadata["chunk_id"])]
+                break
+    # BM25 即使完全不匹配也会返回文档；额外拒绝没有任何词面交集的结果。
+    return [{**document.metadata, "excerpt": document.page_content[:900]}
+            for document in results[:RESULTS_PER_SEARCH]
+            if query_tokens & set(tokenize(document.page_content))]
+
+
 def build_knowledge_graph(retriever: BM25Retriever, model):
     @tool
     def search_knowledge(query: str) -> list[dict]:
         """搜索学习知识库的中文或英文关键词，query应简短具体；返回至多4段原文依据。"""
-        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
-            raise ValueError("invalid_search_query")
-        query = redact_paths(query.strip())
-        query_tokens = set(tokenize(query)) - {"__empty__"}
-        results = retriever.invoke(query)
-        # BM25 即使完全不匹配也会返回文档；额外拒绝没有任何词面交集的结果。
-        return [{**document.metadata, "excerpt": document.page_content[:900]}
-                for document in results[:RESULTS_PER_SEARCH]
-                if query_tokens & set(tokenize(document.page_content))]
+        return search_excerpts(retriever, query)
 
     def agent(state: KnowledgeState):
         choice = "search_knowledge" if state["searches"] == 0 else ("none" if state["searches"] >= MAX_SEARCHES else "auto")

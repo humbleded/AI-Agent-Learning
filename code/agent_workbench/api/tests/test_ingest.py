@@ -66,6 +66,20 @@ def assert_documents_fit_budget(core, documents):
         json.dumps(document.metadata, ensure_ascii=False)
 
 
+def expected_import_fingerprint(core, source):
+    path = Path(source)
+    info = core.DOCUMENT_CATALOG[str(source)]
+    return {
+        "source": str(source),
+        "content_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "title": info["title"],
+        "version": info["version"],
+        "processing_version": core.PROCESSING_VERSION,
+        "tokenizer": core.TOKENIZER_ENCODING,
+        "max_tokens": core.CHUNK_MAX_TOKENS,
+    }
+
+
 def load_temporary_markdown(core, tmp_path, monkeypatch, text):
     path = tmp_path / "boundary.md"
     path.write_text(text, encoding="utf-8")
@@ -94,11 +108,13 @@ def test_real_three_format_graph_preserves_content_versions_and_pdf_provenance(c
     original_state = deepcopy(state)
     updates = list(core.build_ingest_graph().stream(state, stream_mode="updates"))
     assert [next(iter(update)) for update in updates] == [
-        "load_and_chunk_documents", "enrich_documents", "store_documents",
+        "load_and_chunk_documents", "enrich_documents", "prepare_document_records", "store_documents",
+        "finalize_document_records",
     ]
     parsed = updates[0]["load_and_chunk_documents"]["documents"]
     enriched_documents = updates[1]["enrich_documents"]["documents"]
-    documents = updates[2]["store_documents"]["documents"]
+    prepared = updates[2]["prepare_document_records"]
+    documents = updates[3]["store_documents"]["documents"]
     assert len(parsed) == len(enriched_documents) == len(documents)
     for raw, enriched, restored in zip(parsed, enriched_documents, documents):
         assert raw is not enriched
@@ -122,6 +138,30 @@ def test_real_three_format_graph_preserves_content_versions_and_pdf_provenance(c
         }
         by_source[source].append(document)
     assert set(by_source) == set(core.DOCUMENT_CATALOG) == set(converted)
+    expected_cards = {}
+    for source, parts in by_source.items():
+        info = core.DOCUMENT_CATALOG[source]
+        key = core.compute_document_key(info["tenant"], info["document_id"])
+        expected_cards[key] = {
+            "tenant": info["tenant"], "document_id": info["document_id"],
+            "chunk_ids": [part.id for part in parts],
+            "import_fingerprint": expected_import_fingerprint(core, source),
+        }
+    assert prepared["document_records"] == expected_cards
+    assert prepared["previous_document_records"] == dict.fromkeys(expected_cards)
+    final_cards = {key: {**card, "pending_delete_ids": []} for key, card in expected_cards.items()}
+    chunk_ids = [doc.id for doc in documents]
+
+    def assert_persisted_import():
+        records = core.LocalFileStore(core.STORE_DIR.parent / "records")
+        assert set(records.yield_keys()) == set(final_cards)
+        for card in final_cards.values():
+            assert core.read_document_record(card["tenant"], card["document_id"]) == card
+        chunks = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+        assert set(chunks.yield_keys()) == set(chunk_ids)
+        assert chunks.mget(chunk_ids) == documents
+
+    assert_persisted_import()
     assert len({document.id for document in documents}) == len(documents)
     for source, parts in by_source.items():
         expected_hash = hashlib.sha256(Path(source).read_bytes()).hexdigest()
@@ -129,7 +169,10 @@ def test_real_three_format_graph_preserves_content_versions_and_pdf_provenance(c
         assert [part.metadata["chunk_index"] for part in parts] == list(range(len(parts)))
 
     reordered_state = {"file_path": list(reversed(state["file_path"])), "documents": []}
-    reordered = core.build_ingest_graph().invoke(reordered_state)["documents"]
+    repeated_import = core.build_ingest_graph().invoke(reordered_state)
+    assert repeated_import["previous_document_records"] == final_cards
+    assert_persisted_import()
+    reordered = repeated_import["documents"]
     expected_chunks = {
         (doc.metadata["document_id"], doc.metadata["chunk_index"]): doc.model_dump()
         for doc in documents
@@ -284,6 +327,52 @@ def test_document_records_preserve_identity_and_persist_complete_values(core):
     assert record == original
 
 
+def test_read_reusable_chunks_returns_card_order_or_none_if_incomplete(core):
+    source = str(core.SAMPLE_PATH)
+    info = core.DOCUMENT_CATALOG[source]
+    fingerprint = core.build_import_fingerprint(source)
+    first = Document(id="first", page_content="first body", metadata={"source": source})
+    middle = Document(id="middle", page_content="middle body", metadata={"source": source})
+    last = Document(id="last", page_content="last body", metadata={"source": source})
+    store = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    store.mset([(doc.id, doc) for doc in (first, middle, last)])
+    core.write_document_record({
+        "tenant": info["tenant"], "document_id": info["document_id"],
+        "chunk_ids": [last.id, middle.id, first.id], "import_fingerprint": fingerprint,
+    })
+
+    args = (info["tenant"], info["document_id"], fingerprint)
+    assert core.read_reusable_chunks(*args) == [last, middle, first]
+    store.mdelete([middle.id])
+    assert core.read_reusable_chunks(*args) is None
+
+
+@pytest.mark.parametrize("hit_positions", [(0, 2), (0, 1, 2), ()], ids=["mixed", "all-hit", "all-miss"])
+def test_plan_import_files_partitions_paths_and_keeps_all_fingerprints(core, hit_positions):
+    paths = list(reversed(core.DOCUMENT_CATALOG))
+    original_paths = paths.copy()
+    fingerprints = {}
+    cached = {}
+    store = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    for position, source in enumerate(paths):
+        info = core.DOCUMENT_CATALOG[source]
+        identity = {"tenant": info["tenant"], "document_id": info["document_id"]}
+        fingerprint = core.build_import_fingerprint(source)
+        fingerprints[core.compute_document_key(**identity)] = fingerprint
+        if position in hit_positions:
+            doc = Document(id=f"chunk-{position}", page_content=info["title"], metadata={"source": source})
+            store.mset([(doc.id, doc)])
+            core.write_document_record({**identity, "chunk_ids": [doc.id], "import_fingerprint": fingerprint})
+            cached[source] = [doc]
+
+    assert core.plan_import_files(paths) == {
+        "paths_to_parse": [path for path in original_paths if path not in cached],
+        "reused_chunks_by_path": cached,
+        "import_fingerprints": fingerprints,
+    }
+    assert paths == original_paths
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_document_record_uses_the_actual_read_and_rejects_missing(core, monkeypatch, missing):
     record = {
@@ -324,6 +413,107 @@ def test_document_record_uses_the_actual_read_and_rejects_missing(core, monkeypa
     assert record == original
 
 
+@pytest.mark.parametrize("second_owner", [("red", "config"), ("blue", "quickstart")])
+def test_prepare_document_records_interleaved(core, monkeypatch, second_owner):
+    first_owner = ("red", "quickstart")
+    first_key = core.compute_document_key(*first_owner)
+    second_key = core.compute_document_key(*second_owner)
+    old = {"tenant": "red", "document_id": "quickstart", "chunk_ids": ["A0"]}
+    core.write_document_record(old)
+    records = core.STORE_DIR.parent / "records"
+    old_file = records / first_key
+    original_bytes, original_mtime = old_file.read_bytes(), old_file.stat().st_mtime_ns
+    documents = [
+        Document(id=part, page_content=part, metadata={"tenant": tenant, "document_id": doc_id})
+        for part, (tenant, doc_id) in [("A1", first_owner), ("B1", second_owner), ("A2", first_owner)]
+    ]
+    state = {**deepcopy(core.INITIAL_STATE), "documents": documents}
+    original_state = deepcopy(state)
+    read = Mock(wraps=core.read_document_record)
+    monkeypatch.setattr(core, "read_document_record", read)
+
+    result = core.prepare_document_records(state)
+    assert sorted(call.args for call in read.call_args_list) == sorted([first_owner, second_owner])
+    assert state == original_state
+    assert list(records.iterdir()) == [old_file]
+    assert (old_file.read_bytes(), old_file.stat().st_mtime_ns) == (original_bytes, original_mtime)
+    assert not core.STORE_DIR.exists()
+    assert set(result) == {"document_records", "previous_document_records"}
+    previous = result["previous_document_records"]
+    current = result["document_records"]
+    assert previous == {first_key: old, second_key: None}
+    assert set(current) == {first_key, second_key}
+    assert current[first_key]["chunk_ids"] == ["A1", "A2"]
+    assert current[second_key]["chunk_ids"] == ["B1"]
+    assert current[first_key]["chunk_ids"] is not previous[first_key]["chunk_ids"]
+    assert (current[first_key]["tenant"], current[first_key]["document_id"]) == first_owner
+    assert (current[second_key]["tenant"], current[second_key]["document_id"]) == second_owner
+
+
+def test_prepare_document_records_empty_preserves_existing_card(core, monkeypatch):
+    old = {"tenant": "red", "document_id": "quickstart", "chunk_ids": ["A0"]}
+    core.write_document_record(old)
+    old_file = core.STORE_DIR.parent / "records" / core.compute_document_key("red", "quickstart")
+    snapshot = old_file.read_bytes(), old_file.stat().st_mtime_ns
+    read = Mock(wraps=core.read_document_record)
+    monkeypatch.setattr(core, "read_document_record", read)
+    state = deepcopy(core.INITIAL_STATE)
+    state["file_path"] = []
+    before = deepcopy(state)
+    assert core.prepare_document_records(state) == {"document_records": {}, "previous_document_records": {}}
+    read.assert_not_called()
+    assert state == before
+    assert list(old_file.parent.iterdir()) == [old_file]
+    assert (old_file.read_bytes(), old_file.stat().st_mtime_ns) == snapshot
+    assert not core.STORE_DIR.exists()
+
+
+def test_prepare_document_records_propagates_corrupt_old_card(core):
+    store = core.LocalFileStore(core.STORE_DIR.parent / "records")
+    key = core.compute_document_key("red", "quickstart")
+    store.mset([(key, b"{")])
+    doc = Document(id="A1", page_content="A1", metadata={"tenant": "red", "document_id": "quickstart"})
+    state = {**deepcopy(core.INITIAL_STATE), "documents": [doc]}
+    before = deepcopy(state)
+    with pytest.raises(json.JSONDecodeError):
+        core.prepare_document_records(state)
+    assert state == before
+    assert store.mget([key]) == [b"{"]
+
+
+def test_graph_reimport_preserves_chunk_ids_for_same_document_id_across_tenants(core, tmp_path, monkeypatch):
+    paths = []
+    for tenant in ("red", "blue"):
+        path = tmp_path / tenant / "guide.md"
+        path.parent.mkdir()
+        path.write_text(f"# Guide\n\nInstructions for {tenant}.\n", encoding="utf-8")
+        monkeypatch.setitem(core.DOCUMENT_CATALOG, str(path), {
+            "title": "Guide", "version": "1", "tenant": tenant, "document_id": "guide",
+        })
+        paths.append(str(path))
+
+    graph = core.build_ingest_graph()
+
+    def import_and_read(source_paths):
+        documents = graph.invoke({"file_path": source_paths, "documents": []})["documents"]
+        assert len(documents) == 2
+        chunks = {}
+        for doc in documents:
+            tenant = doc.metadata["tenant"]
+            assert core.read_document_record(tenant, "guide") == {
+                "tenant": tenant, "document_id": "guide", "chunk_ids": [doc.id], "pending_delete_ids": [],
+                "import_fingerprint": expected_import_fingerprint(core, tmp_path / tenant / "guide.md"),
+            }
+            chunks[tenant] = (doc.metadata["chunk_index"], doc.id)
+        assert set(chunks) == {"red", "blue"}
+        return chunks
+
+    first = import_and_read(paths)
+    repeated = import_and_read(list(reversed(paths)))
+    assert repeated == first
+    assert all(index == 0 for index, _ in first.values())
+
+
 def test_chunk_indexes_follow_each_document_and_reset_per_call(core):
     first_source, second_source = list(core.DOCUMENT_CATALOG)[:2]
     raw = [
@@ -347,6 +537,45 @@ def test_chunk_indexes_follow_each_document_and_reset_per_call(core):
         if previous_ids is not None:
             assert ids == previous_ids
         previous_ids = ids
+
+
+def test_graph_updates_changed_source_and_preserves_other_document(core, tmp_path, monkeypatch):
+    runbook = tmp_path / "runbook.md"
+    notes = tmp_path / "notes.md"
+    runbook.write_text("# Old install\n\nInstall build 1.\n\n# Old deploy\n\nDeploy build 1.\n", encoding="utf-8")
+    notes.write_text("# Notes\n\nKeep this procedure.\n", encoding="utf-8")
+    for path in (runbook, notes):
+        monkeypatch.setitem(core.DOCUMENT_CATALOG, str(path), {
+            "title": path.stem, "tenant": "ops", "document_id": path.stem, "version": "test",
+        })
+    graph = core.build_ingest_graph()
+    initial = graph.invoke({"file_path": [str(runbook), str(notes)], "documents": []})["documents"]
+    old_chunks = [doc for doc in initial if doc.metadata["source"] == str(runbook)]
+    other_chunks = [doc for doc in initial if doc.metadata["source"] == str(notes)]
+    old_ids = [doc.id for doc in old_chunks]
+    other_ids = [doc.id for doc in other_chunks]
+    assert len(old_ids) >= 2 and other_ids
+    store = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    assert store.mget(old_ids) == old_chunks
+    other_card = core.read_document_record("ops", "notes")
+    assert other_card == {
+        "tenant": "ops", "document_id": "notes", "chunk_ids": other_ids, "pending_delete_ids": [],
+        "import_fingerprint": expected_import_fingerprint(core, notes),
+    }
+
+    runbook.write_text("# Current deploy\n\nDeploy build 2.\n", encoding="utf-8")
+    updated = graph.invoke({"file_path": [str(runbook)], "documents": []})["documents"]
+    current_ids = [doc.id for doc in updated]
+    assert any("Deploy build 2" in doc.page_content for doc in updated)
+    assert set(old_ids).isdisjoint(current_ids)
+    assert core.read_document_record("ops", "runbook") == {
+        "tenant": "ops", "document_id": "runbook", "chunk_ids": current_ids, "pending_delete_ids": [],
+        "import_fingerprint": expected_import_fingerprint(core, runbook),
+    }
+    assert store.mget(current_ids) == updated
+    assert store.mget(old_ids) == [None] * len(old_ids)
+    assert core.read_document_record("ops", "notes") == other_card
+    assert store.mget(other_ids) == other_chunks
 
 
 def test_chunk_ids_change_with_source_and_processing_configuration(core, tmp_path, monkeypatch):
@@ -418,3 +647,222 @@ def test_missing_or_unregistered_source_is_rejected(core, monkeypatch, metadata)
     with pytest.raises(ValueError):
         core.build_ingest_graph().invoke(deepcopy(core.INITIAL_STATE))
     assert parsed == original  # 后一片无效时，也不能把前一阶段的一部分数据改掉。
+
+
+@pytest.mark.parametrize("operation", ["mset", "mget"])
+def test_graph_keeps_old_card_and_chunks_on_store_failure(core, tmp_path, monkeypatch, operation):
+    old_docs = load_temporary_markdown(core, tmp_path, monkeypatch, "# Settings\n\nPort 8000.\n")
+    source = old_docs[0].metadata["source"]
+    info = core.DOCUMENT_CATALOG[source]
+    old_ids = [doc.id for doc in old_docs]
+    old_card = core.read_document_record(info["tenant"], info["document_id"])
+    assert old_card["chunk_ids"] == old_ids
+    Path(source).write_text("# Settings\n\nPort 9000.\n", encoding="utf-8")
+    chunk_store = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+
+    def unexpected_finalize(state):
+        pytest.fail("finalize_document_records ran after a chunk storage failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(core, "finalize_document_records", unexpected_finalize)
+        fault.setattr(core, "create_kv_docstore", lambda store: chunk_store)
+        if operation == "mset":
+            error, message = OSError, "injected chunk write failure"
+            injected = Mock(side_effect=OSError(message))
+        else:
+            error, message = ValueError, "Some documents are missing"
+            injected = Mock(side_effect=lambda keys: [None] * len(keys))
+        fault.setattr(chunk_store, operation, injected)
+        with pytest.raises(error, match=message):
+            core.build_ingest_graph().invoke({"file_path": [source], "documents": []})
+        injected.assert_called_once()
+
+    assert core.read_document_record(info["tenant"], info["document_id"]) == old_card
+    assert chunk_store.mget(old_ids) == old_docs
+
+
+def file_contents(directory):
+    return {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+
+@pytest.fixture
+def deletion_files(core, tmp_path, monkeypatch):
+    chunks = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    for tenant, document_id, current, pending in [
+        ("red", "guide", ["R2", "R3"], ["R1", "R2"]),
+        ("red", "notes", ["N1"], []),
+        ("blue", "guide", ["B1"], []),
+    ]:
+        source = tmp_path / tenant / f"{document_id}.md"
+        source.parent.mkdir(exist_ok=True)
+        source.write_text(f"# {tenant} {document_id}\n", encoding="utf-8")
+        info = {"tenant": tenant, "document_id": document_id, "title": document_id, "version": "1"}
+        monkeypatch.setitem(core.DOCUMENT_CATALOG, str(source), info)
+        for key in set(current + pending):
+            doc = Document(id=key, page_content=key, metadata={**info, "source": str(source)})
+            chunks.mset([(key, doc)])
+        core.write_document_record({
+            "tenant": tenant, "document_id": document_id, "chunk_ids": current, "pending_delete_ids": pending,
+        })
+    return file_contents(tmp_path)
+
+
+@pytest.mark.parametrize("failure", [None, "second-chunk", "record"], ids=["normal", "partial-chunks", "record"])
+def test_delete_document_preserves_neighbors_and_allows_retry(core, tmp_path, monkeypatch, deletion_files, failure):
+    target_ids = ["R1", "R2", "R3"]
+    chunks = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    record_path = core.STORE_DIR.parent / "records" / core.compute_document_key("red", "guide")
+    chunk_paths = {core.STORE_DIR / key for key in target_ids}
+    assert chunk_paths | {record_path} <= deletion_files.keys()
+    assert core.delete_document("red", "absent") is None
+    assert file_contents(tmp_path) == deletion_files
+
+    if failure is not None:
+        real_unlink = Path.unlink
+        removed_chunks = []
+
+        def interrupt_unlink(path, *args, **kwargs):
+            if failure == "second-chunk" and path in chunk_paths and removed_chunks:
+                raise OSError("interrupted chunk removal")
+            if failure == "record" and path == record_path:
+                raise OSError("interrupted record removal")
+            real_unlink(path, *args, **kwargs)
+            if path in chunk_paths:
+                removed_chunks.append(path)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "unlink", interrupt_unlink)
+            with pytest.raises(OSError, match="interrupted"):
+                core.delete_document("red", "guide")
+
+        expected_count = 1 if failure == "second-chunk" else len(target_ids)
+        assert len(removed_chunks) == expected_count
+        # 中断时，目录卡和余下的文件仍与删除前逐字节相同。
+        assert file_contents(tmp_path) == {
+            path: data for path, data in deletion_files.items() if path not in removed_chunks
+        }
+
+    assert core.delete_document("red", "guide") is None
+    assert core.read_document_record("red", "guide") is None
+    assert chunks.mget(target_ids) == [None] * len(target_ids)
+    expected_files = {
+        path: data for path, data in deletion_files.items() if path != record_path and path not in chunk_paths
+    }
+    assert file_contents(tmp_path) == expected_files
+    assert core.delete_document("red", "guide") is None
+    assert file_contents(tmp_path) == expected_files
+
+
+@pytest.mark.parametrize("pending_field", [{}, {"pending_delete_ids": []}], ids=["legacy-card", "empty-pending"])
+def test_delete_document_removes_empty_card(core, pending_field):
+    core.write_document_record({"tenant": "red", "document_id": "empty", "chunk_ids": [], **pending_field})
+    assert core.delete_document("red", "empty") is None
+    assert core.read_document_record("red", "empty") is None
+
+
+def test_delete_document_propagates_corrupt_card(core, tmp_path, deletion_files):
+    records = core.LocalFileStore(core.STORE_DIR.parent / "records")
+    records.mset([(core.compute_document_key("red", "guide"), b"{")])
+    before = file_contents(tmp_path)
+    with pytest.raises(json.JSONDecodeError):
+        core.delete_document("red", "guide")
+    assert file_contents(tmp_path) == before
+
+
+def seed_previous_import(core, source, chunks):
+    """直接用真实 Docling 和磁盘准备上次导入，复导场景可独立于待验整图运行。"""
+    raw_parts = core.DoclingLoader(
+        file_path=source, export_type=core.ExportType.DOC_CHUNKS,
+        converter=core.DOCUMENT_CONVERTER, chunker=core.create_chunker(),
+    ).load()
+    info = core.DOCUMENT_CATALOG[source]
+    fingerprint = core.build_import_fingerprint(source)
+    parts = []
+    for index, raw in enumerate(raw_parts):
+        metadata = {**raw.metadata, **info, "content_hash": fingerprint["content_hash"], "chunk_index": index}
+        chunk_id = core.compute_chunk_id(metadata)
+        parts.append(raw.model_copy(update={"id": chunk_id, "metadata": {**metadata, "chunk_id": chunk_id}}))
+    assert len(parts) >= 2
+    chunks.mset([(doc.id, doc) for doc in parts])
+    return core.write_document_record({
+        "tenant": info["tenant"], "document_id": info["document_id"],
+        "chunk_ids": [doc.id for doc in parts], "pending_delete_ids": [], "import_fingerprint": fingerprint,
+    })
+
+
+@pytest.mark.parametrize("scenario", ["first-import", "only-b-changed", "all-reused"])
+def test_incremental_graph_returns_whole_batch_and_only_processes_changes(core, tmp_path, monkeypatch, scenario):
+    from unittest.mock import patch
+
+    # B 夹在两个可复用文件中间；倒序输入可同时识别按文件名排序、把命中项放到末尾等错误。
+    sources = [str(tmp_path / f"{name}.md") for name in ("c", "b", "a")]
+    changed = sources[1]
+    previous = {}
+    keys = {}
+    chunks = core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR))
+    for source in sources:
+        name = Path(source).stem
+        Path(source).write_text(f"# Install {name}\n\nInstall build 1.\n\n# Run {name}\n\nRun build 1.\n", encoding="utf-8")
+        monkeypatch.setitem(core.DOCUMENT_CATALOG, source, {
+            "tenant": "ops", "document_id": name, "title": name, "version": "1",
+        })
+        key = keys[source] = core.compute_document_key("ops", name)
+        previous[key] = None if scenario == "first-import" else seed_previous_import(core, source, chunks)
+    if scenario == "only-b-changed":
+        Path(changed).write_text("# Updated B\n\nDeploy build 2.\n", encoding="utf-8")
+    to_parse = {"first-import": sources, "only-b-changed": [changed], "all-reused": []}[scenario]
+
+    store_type = core.LocalFileStore
+    with (
+        patch.object(core, "DoclingLoader", wraps=core.DoclingLoader) as loader,
+        patch.object(core.DOCUMENT_CONVERTER, "convert", wraps=core.DOCUMENT_CONVERTER.convert) as convert,
+        patch.object(store_type, "mset", autospec=True, side_effect=store_type.mset) as writes,
+        patch.object(store_type, "mdelete", autospec=True, side_effect=store_type.mdelete) as deletes,
+    ):
+        result = core.build_ingest_graph().invoke({"file_path": sources, "documents": []})
+
+    assert [str(call.kwargs["source"]) for call in convert.call_args_list] == to_parse
+    if not to_parse:
+        loader.assert_not_called()
+        writes.assert_not_called()
+        deletes.assert_not_called()
+    expected_parts = []
+    new_ids = set()
+    for source in sources:
+        key = keys[source]
+        card = core.read_document_record("ops", Path(source).stem)
+        assert card["pending_delete_ids"] == []
+        assert card["import_fingerprint"] == core.build_import_fingerprint(source)
+        parts = chunks.mget(card["chunk_ids"])
+        assert parts and all(part is not None for part in parts)
+        assert [part.metadata["source"] for part in parts] == [source] * len(parts)
+        assert [part.metadata["chunk_index"] for part in parts] == list(range(len(parts)))
+        marker = "build 2" if scenario == "only-b-changed" and source == changed else "build 1"
+        assert marker in " ".join(part.page_content for part in parts)
+        if source in to_parse:
+            new_ids.update(card["chunk_ids"])
+        else:
+            assert card == previous[key]
+        expected_parts.extend(parts)
+    assert result["documents"] == expected_parts
+    assert result["previous_document_records"] == previous
+
+    # 记录每次磁盘调用，包括空批次；分别检查片段键、目录卡键和真正删除的旧 B 片段。
+    written = defaultdict(set)
+    for call in writes.call_args_list:
+        store, pairs = call.args
+        assert pairs
+        written[store.root_path].update(key for key, _ in pairs)
+    expected_writes = {
+        core.STORE_DIR: new_ids,
+        core.STORE_DIR.parent / "records": {keys[source] for source in to_parse},
+    } if to_parse else {}
+    assert written == expected_writes
+    old_b = previous[keys[changed]]["chunk_ids"] if scenario == "only-b-changed" else []
+    deleted = []
+    for call in deletes.call_args_list:
+        store, deleted_keys = call.args
+        assert store.root_path == core.STORE_DIR and deleted_keys
+        deleted.extend(deleted_keys)
+    assert sorted(deleted) == sorted(old_b)
+    assert chunks.mget(old_b) == [None] * len(old_b)

@@ -8,6 +8,7 @@ const router = createRouter({
     { path: "/themes", component: () => import("../views/ThemeGallery.vue") },
     { path: "/gallery", component: () => import("../views/WorkspaceGallery.vue") },
     { path: "/studio", component: () => import("../views/StudioPrototype.vue") },
+    { path: "/practice", component: () => import("../views/PracticeView.vue") },
     {
       path: "/knowledge",
       component: () => import("../views/KnowledgeView.vue"),
