@@ -15,14 +15,15 @@ IMAGE_INPUTS = {
         "index.html", "env.d.ts", "tsconfig*.json", "*.config.*",
     )),
     "code/agent_workbench/api/": ("api", (
-        "*.py", "test/*", "tests/*", "Dockerfile*", ".dockerignore", "*requirements*.txt",
+        "alembic.ini", "*.py", "test/*", "tests/*", "Dockerfile*", ".dockerignore", "*requirements*.txt",
     )),
     "code/stage6/engineering_docs_rag/": ("api", (
         "ingest.py", "knowledge_agent.py", "*requirements.txt", "sample_docs/*",
         "tests/*", "test_*.py",
     )),
+    "code/agent_workbench/evaluation/": ("api", ("*.json", "*.py")),
     "code/stage8/incident_change_review_agent/": ("api", (
-        "incident_graph.py", "requirements.txt", "tests/*", "test_*.py",
+        "incident*.py", "requirements.txt", "tests/*", "test_*.py",
     )),
 }
 

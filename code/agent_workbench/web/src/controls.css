@@ -1,0 +1,27 @@
+.control-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:1rem;align-items:start}
+.control-panel {padding:1.5rem;margin-bottom:1rem;overflow-wrap:anywhere}
+.control-panel h2 {margin-top:0}.control-panel hr {margin:2rem 0;opacity:.3}
+.control-form {display:grid;gap:.8rem}.control-form label {display:grid;gap:.3rem}
+.control-form input,.control-form select,.control-form textarea,.retrieval-options select {padding:.55rem;border:1px solid #99a9a8;border-radius:.4rem;color:inherit;background:transparent;font:inherit}
+.control-form textarea {resize:vertical}.control-panel button,.page-intro>button {padding:.5rem .8rem;border-radius:.4rem;border:1px solid #a0b5b2;background:transparent;color:inherit;cursor:pointer;margin-right:.3rem}
+.control-panel .action {background:#175e56;color:white}.control-panel button:disabled{opacity:.5;cursor:wait}
+.control-panel article,.control-panel details {border-top:1px solid #ccd9d7;padding:1rem 0;margin-top:.5rem}
+.control-panel img {max-width:100%;max-height:240px}.control-panel audio,.control-panel progress {max-width:100%}
+.control-panel table{width:100%;text-align:left}.control-panel td,.control-panel th{padding:.4rem}.control-panel summary{cursor:pointer}
+.control-panel dl {display:grid;grid-template-columns:auto 1fr;gap:.4rem 1rem}.control-panel dd{font-variant-numeric:tabular-nums}
+.login-page {min-height:100vh;display:grid;place-content:center;padding:1rem}.login-page .panel{min-width:min(24rem,90vw)}
+.retrieval-options {display:flex;align-items:center;gap:.8rem;flex-wrap:wrap;font-size:.85rem}.operation-error{color:#a43927}
+.readonly-notice {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem;padding:1.25rem 1.5rem;margin-bottom:1rem}
+.readonly-notice p {margin:.35rem 0 0;font-size:.875rem;line-height:1.6}
+.account-link {color:inherit;text-decoration:underline;text-underline-offset:.2em;font-size:.875rem;white-space:nowrap}
+@media (min-width:761px) {
+  .sidebar nav {min-height:0;overflow-y:auto}
+  .sidebar .profile {flex:none}
+  .sidebar-note {padding-top:1rem}
+}
+@media (min-width:761px) and (max-height:1000px) {
+  .sidebar-note {display:none}
+  .workspace-label {margin-top:1.25rem}
+  .sidebar .nav-link {padding-block:.6rem;margin-bottom:.2rem}
+  .sidebar .profile {margin-top:auto}
+}

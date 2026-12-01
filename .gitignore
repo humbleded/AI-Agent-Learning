@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!*.example
 *.key
 *.pem
 
@@ -21,6 +22,7 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+deliverables/*.bundle
 code/stage6/engineering_docs_rag/.ingest_store/
 resources/sandbox/
 resources/stage0_5/

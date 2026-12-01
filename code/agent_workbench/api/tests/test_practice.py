@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 import pytest
 
 
+pytestmark = pytest.mark.usefixtures("owner_client")
+
+
 spec = importlib.util.spec_from_file_location("workbench_practice_api", Path(__file__).resolve().parents[1] / "main.py")
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)

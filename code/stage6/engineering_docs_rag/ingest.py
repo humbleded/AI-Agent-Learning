@@ -169,22 +169,57 @@ def plan_import_files(file_paths: list[str]) -> ImportPlan:
 
 
 def load_and_chunk_documents(state: IngestState) -> dict[str, object]:
-    """入口解析与切分：用 DoclingLoader 解析文件列表并直接切成原生片段（含 source 和 dl_meta）。"""
-    # TODO（文件异常）：按文件隔离空内容和解析失败，返回成功片段及本批 file_errors（全命中时为空列表）。
-    plan_import_file = plan_import_files(state["file_path"])
-    import_fingerprints = plan_import_file["import_fingerprints"]
-    reused_chunks_by_path = plan_import_file["reused_chunks_by_path"]
-    paths_to_parse = plan_import_file["paths_to_parse"]
-    if not paths_to_parse:
-        return {"documents": [], "import_fingerprints": import_fingerprints, "reused_chunks_by_path": reused_chunks_by_path,"file_errors": []}
-    # 只解析需要的路径，Loader 会按文件顺序返回片段列表
-    loader = DoclingLoader(
-        file_path=paths_to_parse,
-        export_type=ExportType.DOC_CHUNKS,
-        converter=DOCUMENT_CONVERTER,
-        chunker=create_chunker(),
-    )
-    return {"documents": loader.load(), "import_fingerprints": import_fingerprints, "reused_chunks_by_path": reused_chunks_by_path}
+    """只隔离输入读取与解析错误。损坏的目录卡、存储或切分配置仍应中止。"""
+    documents = []
+    errors = []
+    fingerprints = {}
+    reused = {}
+    chunker = None
+    for source in state["file_path"]:
+        if source not in DOCUMENT_CATALOG:
+            raise ValueError("unregistered_source")
+        info = DOCUMENT_CATALOG[source]
+        try:
+            fingerprint = build_import_fingerprint(source)
+        except OSError:
+            errors.append(_file_error(source, "PARSE_FAILED"))
+            continue
+        key = compute_document_key(info["tenant"], info["document_id"])
+        cached = read_reusable_chunks(info["tenant"], info["document_id"], fingerprint)
+        if cached is not None:
+            fingerprints[key] = fingerprint
+            reused[source] = cached
+            continue
+        if chunker is None:
+            chunker = create_chunker()
+        try:
+            path = Path(source)
+            empty = path.stat().st_size == 0
+            if not empty and path.suffix.lower() in (".md", ".txt"):
+                empty = not path.read_text(encoding="utf-8-sig").strip()
+            parsed = [] if empty else DoclingLoader(
+                file_path=source, export_type=ExportType.DOC_CHUNKS,
+                converter=DOCUMENT_CONVERTER, chunker=chunker,
+            ).load()
+        except (ConversionError, OSError, ValueError, RuntimeError):
+            errors.append(_file_error(source, "PARSE_FAILED"))
+            continue
+        if any(part.metadata.get("source") != source for part in parsed):
+            raise ValueError("invalid_parser_source")
+        usable = [part for part in parsed if part.page_content.strip()]
+        if not usable:
+            errors.append(_file_error(source, "EMPTY_CONTENT"))
+            continue
+        documents.extend(usable)
+        fingerprints[key] = fingerprint
+    return {"documents": documents, "import_fingerprints": fingerprints,
+            "reused_chunks_by_path": reused, "file_errors": errors}
+
+
+def _file_error(source: str, code: Literal["EMPTY_CONTENT", "PARSE_FAILED"]) -> FileImportError:
+    info = DOCUMENT_CATALOG[source]
+    return {"tenant": info["tenant"], "document_id": info["document_id"], "file_name": Path(source).name,
+            "code": code, "message": "文件没有可提取正文。" if code == "EMPTY_CONTENT" else "文件无法读取或解析。"}
 
 
 def compute_content_hash(file_path: str) -> str:

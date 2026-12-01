@@ -15,6 +15,9 @@ from fastapi.testclient import TestClient
 import pytest
 
 
+pytestmark = pytest.mark.usefixtures("owner_client")
+
+
 spec = importlib.util.spec_from_file_location("workbench_api", Path(__file__).resolve().parents[1] / "main.py")
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
@@ -52,26 +55,19 @@ def test_invalid_input_never_starts_run(payload):
     assert "must-not-echo" not in response.text
 
 
-def test_rag_todo_returns_explanatory_error(monkeypatch):
-    monkeypatch.setattr(api, "rag_core", lambda: SimpleNamespace(build_ingest_graph=Mock(side_effect=NotImplementedError)))
+def test_rag_store_failure_returns_safe_error(monkeypatch):
+    monkeypatch.setattr(api, "knowledge_core", lambda: SimpleNamespace(import_samples=Mock(side_effect=RuntimeError("private"))))
     response = client.post("/api/rag/import")
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "RAG_NOT_READY"
-    assert response.json()["error"]["message"] == "文档导入流程尚未就绪，请完成读取流程后重试。"
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "RAG_IMPORT_FAILED"
+    assert "private" not in response.text
 
 
-def test_sample_preview_uses_real_docling_loader(monkeypatch):
-    import langchain_docling
-    from langchain_docling.loader import ExportType
-
-    loader = Mock(wraps=langchain_docling.DoclingLoader)
-    monkeypatch.setattr(langchain_docling, "DoclingLoader", loader)
+def test_sample_preview_reads_bundled_markdown():
     response = client.get("/api/rag/sample")
     assert response.status_code == 200
-    loader.assert_called_once_with(file_path=str(api.SAMPLE_PATH), export_type=ExportType.MARKDOWN)
     assert "TICKET_PORT=8000" in response.json()["content"]
-    assert "工单服务" in response.json()["content"]
-    assert response.json()["metadata"] == {"source": str(api.SAMPLE_PATH), "title": "工单服务：快速开始", "version": "1.0"}
+    assert response.json()["metadata"]["source"] == api.SAMPLE_PATH.name
     assert response.json()["fictional"] is True
 
 
@@ -84,20 +80,14 @@ def test_missing_sample_returns_stable_error(monkeypatch, tmp_path):
     assert str(tmp_path) not in response.text
 
 
-def test_rag_forwards_only_results_from_graph(monkeypatch):
-    metadata = {
-        "source": "fixture.pdf", "title": "测试交接手册", "version": "1.1",
-        "dl_meta": {"headings": ["交接"], "doc_items": [
-            {"self_ref": "#/texts/3", "prov": [{"page_no": 2, "charspan": [0, 12]}]},
-        ]},
-    }
-    invoke = Mock(return_value={"documents": [SimpleNamespace(page_content="test fixture", metadata=metadata)]})
-    state = {"file_path": ["fixture.pdf"], "documents": []}
-    monkeypatch.setattr(api, "rag_core", lambda: SimpleNamespace(build_ingest_graph=lambda: SimpleNamespace(invoke=invoke), INITIAL_STATE=state))
+def test_import_preserves_success_and_file_errors(monkeypatch):
+    result = {"documents": [{"page_content": "ok", "metadata": {"tenant": "demo-team"}}], "count": 1,
+              "file_errors": [{"file_name": "broken.pdf", "code": "PARSE_FAILED"}]}
+    save = Mock(return_value=result)
+    monkeypatch.setattr(api, "knowledge_core", lambda: SimpleNamespace(import_samples=save))
     response = client.post("/api/rag/import")
-    assert response.status_code == 200
-    assert response.json() == {"documents": [{"page_content": "test fixture", "metadata": metadata}], "count": 1}
-    invoke.assert_called_once_with(state)
+    assert response.status_code == 200 and response.json() == result
+    save.assert_called_once_with("demo-team")
 
 
 @pytest.mark.parametrize(("preset_id", "reason"), [("no_signals", "evidence_insufficient"), ("step_limit", "max_steps_reached")])
@@ -169,7 +159,7 @@ def test_knowledge_translates_events_and_hides_source_failures(monkeypatch):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert frames(response) == [(part["event"], part["data"]) for part in payloads]
-    core.stream_knowledge.assert_called_once_with("test")
+    core.stream_knowledge.assert_called_once_with("test", mode="hybrid", tenant="demo-team", memory_context=[], offline_only=False)
     response = client.get("/api/knowledge/source/unknown")
     assert response.status_code == 404
     assert "private-absolute-path" not in response.text
@@ -178,7 +168,7 @@ def test_knowledge_translates_events_and_hides_source_failures(monkeypatch):
 def test_knowledge_status_preserves_candidate_semantics(monkeypatch):
     status = {"available": True, "candidate_count": 3, "file_count": 3, "skipped_count": 1,
               "scopes": ["02-Concepts"], "limits": {"max_searches": 2}}
-    monkeypatch.setattr(api, "knowledge_core", lambda: SimpleNamespace(knowledge_status=lambda: status))
+    monkeypatch.setattr(api, "knowledge_core", lambda: SimpleNamespace(knowledge_status=lambda **options: status))
     response = client.get("/api/knowledge/status")
     assert response.status_code == 200
     assert response.json() == status
@@ -199,7 +189,7 @@ def test_knowledge_midstream_failure_preserves_sent_sources_and_safe_next_step(m
     retrieval = {"query": "RAG", "search_count": 1, "sources": [{"citation_id": "K1", "excerpt": "真实检索片段"}]}
     classified = {"code": "KNOWLEDGE_MODEL_FAILED", "message": "本次模型调用失败。", "next_step": "保留资料并稍后重试。"}
 
-    def failing_stream(question):
+    def failing_stream(question, **options):
         yield {"event": "retrieval", "data": retrieval}
         if caught_by_core:
             yield {"event": "error", "data": classified}

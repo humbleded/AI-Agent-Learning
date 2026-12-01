@@ -5,3 +5,5 @@ httpx==0.28.1
 -r ../../stage8/incident_change_review_agent/requirements.txt
 -r ../../stage6/engineering_docs_rag/requirements.txt
 -r ../../stage6/engineering_docs_rag/knowledge-requirements.txt
+
+-r requirements-product.txt

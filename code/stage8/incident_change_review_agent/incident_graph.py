@@ -22,17 +22,18 @@
     G8-00 v1 核心和离线回归测试已经闭合；2026-09-05 正式验收 PASS。
 
 I9 只使用内存 fake、spy 与故障注入，不新增真实 DeepSeek 调用。
-暂不加入 checkpointer、thread state、interrupt/resume 或长期 Memory。
+原流式入口保留，产品入口 build_review_graph() 使用持久化线程与图内审批。
 """
 
 import os
+from time import perf_counter
 from collections.abc import Callable, Iterator
 from operator import add
 from typing import Annotated, Literal, TypedDict
 
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import UpdatesStreamPart
+from langgraph.types import UpdatesStreamPart, interrupt
 from openai import OpenAI
 
 
@@ -492,3 +493,83 @@ def stream_incident_updates(
     # 而不是一次性返回整个结果列表。这样可以实现流式处理，
     # 允许调用者在 Graph 运行过程中实时接收和处理更新，而不必等待整个 Graph 执行完毕。
     yield from graph.stream(initial_state, stream_mode="updates", version="v2")
+
+
+class ReviewState(TypedDict, total=False):
+    preset_id: str
+    mode: str
+    provider: str
+    status: str
+    proposal: str
+    evidence: dict
+    handoff: dict
+    stop_reason: str
+    approval: dict
+    trace: Annotated[list[dict], add]
+
+
+def build_review_graph(checkpointer, read_evidence, reason):
+    """The only external operations are three allowlisted reads and bounded inference."""
+    def stop(reason_code):
+        return {"status": "stopped", "stop_reason": reason_code}
+
+    def collect(state: ReviewState):
+        if state["preset_id"] == "no_signals":
+            return stop("evidence_insufficient")
+        if state["preset_id"] == "step_limit":
+            return stop("max_steps_reached")
+        started = perf_counter()
+        role = "collector" if state["mode"] == "multi" else "diagnostician"
+        evidence, trace, error = read_evidence()
+        if error:
+            trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
+                          "tokens": 0, "outcome": error})
+            return {**stop(error), "trace": trace}
+        if not evidence["service_logs"]["events"]:
+            trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
+                          "tokens": 0, "outcome": "evidence_insufficient"})
+            return {**stop("evidence_insufficient"), "evidence": evidence, "trace": trace}
+        checked, usage, model_trace, error = reason(role, evidence, {}, state["provider"])
+        trace.extend(model_trace)
+        trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
+                      "tokens": usage, "outcome": error or "ok"})
+        if error:
+            return {**stop(error), "evidence": evidence, "trace": trace}
+        if role == "collector":
+            return {"status": "reviewing", "evidence": evidence, "trace": trace,
+                    "handoff": {"from": role, "to": "reviewer", "summary": checked,
+                                "evidence_ids": list(evidence)}}
+        return {"status": "pending", "evidence": evidence, "proposal": checked, "trace": trace}
+
+    def review(state: ReviewState):
+        started = perf_counter()
+        handoff = state["handoff"]
+        if handoff["to"] != "reviewer" or set(handoff["evidence_ids"]) != set(state["evidence"]):
+            return stop("invalid_handoff")
+        proposal, usage, trace, error = reason("reviewer", state["evidence"], handoff, state["provider"])
+        trace.append({"role": "reviewer", "kind": "agent", "elapsed_ms": elapsed(started),
+                      "tokens": usage, "outcome": error or "ok"})
+        if error:
+            return {**stop(error), "trace": trace}
+        return {"status": "pending", "proposal": proposal, "trace": trace}
+
+    def approval(state: ReviewState):
+        decision = interrupt({"proposal": state["proposal"], "allowed": ["approve", "edit", "reject"]})
+        return {"approval": decision, "proposal": decision.get("text") or state["proposal"],
+                "status": "rejected" if decision["decision"] == "reject" else "completed",
+                "trace": [{"role": "human", "kind": "approval", "outcome": decision["decision"]}]}
+
+    def elapsed(started):
+        return round((perf_counter() - started) * 1000, 3)
+
+    graph = StateGraph(ReviewState)
+    graph.add_node("collect", collect)
+    graph.add_node("review", review)
+    graph.add_node("approval", approval)
+    graph.add_edge(START, "collect")
+    graph.add_conditional_edges("collect", lambda s: s["status"],
+                                {"reviewing": "review", "pending": "approval", "stopped": END})
+    graph.add_conditional_edges("review", lambda s: s["status"],
+                                {"pending": "approval", "stopped": END})
+    graph.add_edge("approval", END)
+    return graph.compile(checkpointer=checkpointer)

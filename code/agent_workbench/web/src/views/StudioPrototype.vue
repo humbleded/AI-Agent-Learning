@@ -24,6 +24,8 @@ import {
   X,
   ZoomIn
 } from '@lucide/vue'
+import RetrievalOptions from '../components/RetrievalOptions.vue'
+import { isGuest, signOut, user } from '../lib/auth'
 import { useKnowledgeSession, type Source } from '../lib/knowledgeSession'
 import MarkdownText from '../components/MarkdownText.vue'
 import { parseWorkspaceMode, preferredMode } from '../lib/workspaceMode'
@@ -61,11 +63,11 @@ const {
 const candidateCount = computed(() => status.value?.candidate_count ?? status.value?.file_count ?? 0)
 const scopeLabels: Record<string, string> = { '02-Concepts': '概念笔记', '03-Courses': '课程资料', '05-Papers': '论文资料' }
 const scopeDescription = computed(
-  () => status.value?.scopes?.map(scope => scopeLabels[scope] ?? scope).join('、') || '等待后端返回读取范围'
+  () => isGuest.value ? '公开工程样本' : status.value?.scopes?.map(scope => scopeLabels[scope] ?? scope).join('、') || '等待后端返回读取范围'
 )
 const resultTitle = computed(() => {
   if (!result.value) return '最终答案'
-  if (!result.value.refused) return '基于你的笔记'
+  if (!result.value.refused) return isGuest.value ? '基于公开原文' : '基于你的笔记'
   switch (result.value.reason_code) {
     case 'NO_READABLE_DOCUMENTS':
       return '本次没有可用于检索的资料'
@@ -77,18 +79,20 @@ const resultTitle = computed(() => {
       return '本次未能作答'
   }
 })
-const exampleQuestions = [
+const exampleQuestions = computed(() => isGuest.value
+  ? [{ title: '工单服务的默认端口', question: '工单服务的默认端口是多少？' }]
+  : [
   { title: '工具有结果，流程没继续', question: '工具已经返回了结果，Agent 为什么没有继续回答？我该检查工具结果怎样回填给模型？' },
   { title: '工具失败，该重试还是停止', question: 'Agent 调用工具失败时，哪些情况适合重试，哪些情况应该停止？怎样避免一直重试？' },
   { title: '进程重启，如何恢复任务', question: 'LangGraph 任务运行到一半进程重启了，怎样恢复之前的执行？需要保存什么？' }
-]
+])
 const ExampleQuestions = defineComponent({
   name: 'StudioExampleQuestions',
   setup: () => () =>
     h(
       'div',
       { class: 'studio-example-questions', 'aria-label': '按任务选择示例问题' },
-      exampleQuestions.map(example =>
+      exampleQuestions.value.map(example =>
         h(
           'button',
           {
@@ -124,7 +128,7 @@ watch(layout, next => {
 function openSource(source: Source) {
   selectSource(source)
   drawerTab.value = 'reader'
-  readerTab.value = 'excerpt'
+  readerTab.value = 'full'
   drawerOpen.value = true
 }
 function startFresh() {
@@ -185,13 +189,14 @@ const QueryComposer = defineComponent({
       },
       [
         h('label', { for: 'studio-question' }, layout.value === 'canvas' ? '给流程一个问题' : '你想从笔记中找到什么？'),
+        h(RetrievalOptions),
         h('textarea', {
           id: 'studio-question',
           value: question.value,
           disabled: running.value,
           maxlength: status.value?.limits?.max_question_chars ?? 1000,
           rows: layout.value === 'canvas' ? 6 : 3,
-          placeholder: '例如：Tool Calling 与多步 Agent 有什么区别？',
+          placeholder: isGuest.value ? '例如：工单服务的默认端口是多少？' : '例如：Tool Calling 与多步 Agent 有什么区别？',
           onInput: (event: Event) => {
             question.value = (event.target as HTMLTextAreaElement).value
           },
@@ -213,7 +218,9 @@ const QueryComposer = defineComponent({
             ]
           )
         ]),
-        h('p', { class: 'studio-data-note' }, '问题与命中的少量片段发送给 DeepSeek；检索在本机完成，原笔记只读。')
+        h('p', { class: 'studio-data-note' }, isGuest.value
+          ? '按关键词检索公开样本并摘录原文。访客共享 24 小时问答额度。'
+          : '问题与命中的少量片段发送给已配置的模型，检索在本机完成。')
       ]
     )
 })
@@ -385,14 +392,16 @@ function resetCanvas() {
       </nav>
       <RouterLink to="/practice" class="studio-practice">知识练习</RouterLink>
       <RouterLink to="/" class="studio-home">返回工作台</RouterLink>
+      <RouterLink v-if="isGuest" to="/login" class="account-link">登录</RouterLink>
+      <template v-else><span>{{user?.username}}</span><button class="studio-text-button" @click="signOut">退出</button></template>
     </header>
     <div class="studio-context">
       <div>
         <span :class="['studio-connection-dot', { connected: status?.available }]"></span
         ><strong>{{
-          status?.available ? '已扫描到候选笔记' : status ? '未扫描到候选笔记' : statusError ? '知识库状态读取失败' : '正在读取知识库状态'
+          status?.available ? (isGuest ? '公开资料已连接' : '已扫描到候选笔记') : status ? '等待可检索资料' : statusError ? '知识库状态读取失败' : '正在读取知识库状态'
         }}</strong
-        ><span v-if="status">{{ candidateCount }} 份候选笔记 · 查询时验证读取</span
+        ><span v-if="status">{{ isGuest ? `${status.stored_document_count} 份公开资料` : `${candidateCount} 份候选笔记 · 查询时验证读取` }}</span
         ><button @click="refreshStatus" :disabled="running" aria-label="刷新知识库状态"><RefreshCw :size="12" /></button>
       </div>
       <span>同一次查询 · 切换模式保留结果</span>
@@ -400,7 +409,7 @@ function resetCanvas() {
     <p v-if="statusError" class="studio-status-error" role="alert">{{ statusError }}</p>
     <div class="studio-scope-note">
       <span :title="status?.scopes?.join('、')">只读范围：{{ scopeDescription }}</span
-      ><span>个人记忆不在范围内</span>
+      ><span v-if="isGuest">公开只读模式</span>
     </div>
     <details v-if="indexStats" class="studio-index-status" :open="indexStats.read_failed_count > 0">
       <summary>
@@ -526,7 +535,7 @@ function resetCanvas() {
               <div v-if="result.sources.length" class="studio-answer-sources">
                 <span>查看出处</span
                 ><button v-for="source in result.sources" :key="source.citation_id" @click="openSource(source)" :title="source.title">
-                  {{ source.citation_id }} <ArrowRight :size="11" />
+                  [{{ source.citation_id }}] <ArrowRight :size="11" />
                 </button>
               </div>
               <div class="studio-answer-note">{{ result.search_count }} 次实际检索 · 点击引用按钮核对原文</div>

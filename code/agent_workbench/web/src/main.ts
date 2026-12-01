@@ -4,6 +4,7 @@ import router from "./router";
 import { ElAlert, ElButton, ElOption, ElSelect, ElTag } from "element-plus";
 import "element-plus/dist/index.css";
 import "./style.css";
+import "./controls.css";
 import "./themes.css";
 import { initializeTheme } from "./lib/theme";
 

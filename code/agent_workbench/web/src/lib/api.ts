@@ -1,3 +1,4 @@
+import { apiFetch } from './auth';
 export interface ModuleInfo {
   id: string;
   title: string;
@@ -24,7 +25,7 @@ export async function getJson<T>(
   url: string,
   options?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(url, options);
+  const response = await apiFetch(url, options);
   const data = await response.json();
   if (!response.ok)
     throw new Error(

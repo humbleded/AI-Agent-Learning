@@ -1,11 +1,4 @@
-"""统一学习工作台的本地 API；适配真实课程核心，不代写当前练习。
-
-从仓库根目录启动：
-    .venv/Scripts/python.exe -m uvicorn main:app --app-dir code/agent_workbench/api --host 127.0.0.1 --port 8765
-
-接口保持固定教学输入；正常诊断通过已有核心调用真实 DeepSeek。
-StreamingResponse、测试和错误处理按 FastAPI 官方文档核验于 2026-09-08。
-"""
+"""Authenticated API for the workbench."""
 
 from collections.abc import Iterator
 from copy import deepcopy
@@ -29,7 +22,15 @@ RAG_PATH = CODE_ROOT / "stage6/engineering_docs_rag/ingest.py"
 SAMPLE_PATH = RAG_PATH.parent / "sample_docs/quickstart.md"
 KNOWLEDGE_PATH = RAG_PATH.parent / "knowledge_agent.py"
 
-app = FastAPI(title="Agent 学习工作台", version="0.1.0")
+API_DIR = Path(__file__).resolve().parent
+if str(API_DIR) not in sys.path:
+    sys.path.insert(0, str(API_DIR))
+
+from platform_v2 import install_platform, memory_terms, principal
+import incident_runs
+import telemetry
+
+app = FastAPI(title="Agent 工作台", version="2.0.0")
 
 
 def load_module(name: str, path: Path) -> ModuleType:
@@ -63,6 +64,10 @@ def error_response(status: int, code: str, message: str) -> JSONResponse:
 
 practice = load_module("workbench_practice", Path(__file__).with_name("practice.py"))
 app.include_router(practice.router_for(lambda: knowledge_core()))
+app.include_router(incident_runs.router_for(incident_core, span=telemetry.span))
+app.include_router(telemetry.router)
+install_platform(app)
+app.add_middleware(telemetry.TraceMiddleware)
 
 
 @app.exception_handler(practice.PracticeError)
@@ -75,30 +80,18 @@ async def invalid_input(request: Request, exc: RequestValidationError) -> JSONRe
     if request.url.path.startswith("/api/practice"):
         return error_response(422, "INVALID_INPUT", "请检查练习输入。主题限 1–160 字，作答限 1–4000 字。")
     if request.url.path.startswith("/api/knowledge"):
-        return error_response(422, "INVALID_INPUT", "请提供 1–1000 字的问题；当前接口只接受 question。")
-    return error_response(422, "INVALID_INPUT", "请使用页面提供的场景编号；当前接口只接受 preset_id。")
+        return error_response(422, "INVALID_INPUT", "请提供 1–1000 字的问题，并选择有效的检索方式。")
+    return error_response(422, "INVALID_INPUT", "输入格式有误，请检查必填字段、类型和长度。")
 
 
 @app.get("/api/health")
 def health() -> dict:
-    modules = []
-    try:
-        incident_core().build_incident_graph()
-        incident_status, incident_detail = "available", "已有真实 LangGraph 核心；正常场景会调用 DeepSeek。"
-    except Exception:
-        incident_status, incident_detail = "unavailable", "故障诊断核心当前无法加载，请检查本地依赖或代码。"
-    modules.append({"id": "incidents", "title": "故障诊断与变更评审", "status": incident_status, "detail": incident_detail})
-    try:
-        graph = rag_core().build_ingest_graph()
-        if not callable(getattr(graph, "invoke", None)):
-            raise NotImplementedError
-        rag_status, rag_detail = "ready_to_run", "读取图入口已提供，点击导入以验证真实读取结果。"
-    except (NotImplementedError, AttributeError):
-        rag_status, rag_detail = "not_ready", "R6-01-G3 读取节点与图待完成；可先查看教学原文。"
-    except Exception:
-        rag_status, rag_detail = "unavailable", "文档读取核心当前无法加载，请检查本地依赖或代码。"
-    modules.append({"id": "rag", "title": "工程文档助手", "status": rag_status, "detail": rag_detail})
-    return {"status": "ok", "modules": modules}
+    from rag_providers import providers
+    embedding, reranker = providers()
+    return {"status": "ok", "modules": [
+        {"id": "incidents", "title": "故障诊断与变更评审", "status": "available", "detail": "支持持久化审批和只读工具。"},
+        {"id": "rag", "title": "工程文档检索", "status": "ready_to_run", "detail": "支持持久化关键词与向量检索。"}],
+        "providers": {"embedding": embedding.name, "rerank": reranker.name}}
 
 
 PRESETS = (
@@ -156,6 +149,7 @@ def incident_events(state: dict) -> Iterator[str]:
         yield sse("final", {key: result[key] for key in ("conclusion", "stop_reason", "evidence", "step_count")})
     except Exception:
         # 不向浏览器返回 Provider 原始异常、请求对象或配置内容。
+        telemetry.trace_error("INCIDENT_RUN_FAILED")
         yield sse("error", {"code": "INCIDENT_RUN_FAILED", "message": "本次运行未能完成。请检查后端代码或模型服务后重新运行；本次未执行任何变更。"})
     finally:
         if updates is not None and callable(getattr(updates, "close", None)):
@@ -173,49 +167,39 @@ def stream_incident(request: IncidentRequest):
 
 @app.get("/api/rag/sample")
 def rag_sample():
-    # 助手准备的 Docling 解析预览不经过 G3 图；解析可能重排 Markdown，不能当作用户实现证据。
     try:
-        from langchain_docling import DoclingLoader
-        from langchain_docling.loader import ExportType
-
-        document = DoclingLoader(file_path=str(SAMPLE_PATH), export_type=ExportType.MARKDOWN).load()[0]
-        return {"file_name": SAMPLE_PATH.name, "content": document.page_content, "metadata": {**document.metadata, "title": "工单服务：快速开始", "version": "1.0"}, "fictional": True}
-    except (OSError, RuntimeError, ImportError, IndexError):
-        # Docling 的 ConversionError 继承 RuntimeError，缺文件/转换失败也返回同一格式。
-        return error_response(500, "RAG_SAMPLE_UNAVAILABLE", "教学资料解析预览暂时不可用，请检查 quickstart.md 文件与 Docling 依赖。")
+        return {"file_name": SAMPLE_PATH.name, "content": SAMPLE_PATH.read_text(encoding="utf-8"),
+                "metadata": {"source": SAMPLE_PATH.name, "title": "工单服务：快速开始", "version": "1.0"}, "fictional": True}
+    except (OSError, UnicodeError):
+        return error_response(500, "RAG_SAMPLE_UNAVAILABLE", "教学资料解析预览暂时不可用。")
 
 
 @app.post("/api/rag/import")
-def import_rag():
+def import_rag(http: Request):
     try:
-        core = rag_core()
-        graph = core.build_ingest_graph()
-        result = graph.invoke(deepcopy(core.INITIAL_STATE))
-        documents = [{"page_content": doc.page_content, "metadata": doc.metadata} for doc in result["documents"]]
-        if not documents:
-            raise ValueError("no_documents_returned")
-        return {"documents": documents, "count": len(documents)}
-    except (NotImplementedError, AttributeError):
-        return error_response(409, "RAG_NOT_READY", "文档导入流程尚未就绪，请完成读取流程后重试。")
+        return knowledge_core().import_samples(principal(http).tenant)
     except Exception:
-        return error_response(500, "RAG_IMPORT_FAILED", "文档导入失败，请检查样本文件能否访问、来源信息是否齐全，以及后端解析依赖。")
+        return error_response(503, "RAG_IMPORT_FAILED", "无法保存样本文档，请检查数据库及检索组件。")
 
 
 class KnowledgeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=1000)
+    mode: Literal["bm25", "hybrid"] = "hybrid"
+    use_memory: bool = False
 
 
 @app.get("/api/knowledge/status")
-def knowledge_status():
+def knowledge_status(http: Request):
     try:
-        return knowledge_core().knowledge_status()
+        user = principal(http)
+        return knowledge_core().knowledge_status(tenant=user.tenant, offline_only=user.role == "guest")
     except Exception:
         return error_response(503, "KNOWLEDGE_UNAVAILABLE", "知识库连接暂不可用，请检查本地目录和知识库组件依赖。")
 
 
 @app.post("/api/knowledge/stream")
-def query_knowledge(request: KnowledgeRequest):
+def query_knowledge(request: KnowledgeRequest, http: Request):
     question = request.question.strip()
     if not question:
         return error_response(422, "INVALID_INPUT", "请先输入一个问题。")
@@ -224,11 +208,18 @@ def query_knowledge(request: KnowledgeRequest):
     except Exception:
         return error_response(503, "KNOWLEDGE_UNAVAILABLE", "知识库组件暂不可用，请检查后端依赖。")
 
+    user = principal(http)
+
     def events():
         try:
-            for part in core.stream_knowledge(question):
+            memory = memory_terms(user, question) if request.use_memory and user.role != "guest" else []
+            for part in core.stream_knowledge(question, mode=request.mode, tenant=user.tenant,
+                                              memory_context=memory, offline_only=user.role == "guest"):
+                if part["event"] == "error":
+                    telemetry.trace_error(part["data"]["code"])
                 yield sse(part["event"], part["data"])
         except Exception:
+            telemetry.trace_error("KNOWLEDGE_RUN_FAILED")
             yield sse("error", {"code": "KNOWLEDGE_RUN_FAILED", "message": "本次知识库查询意外中断。",
                                 "next_step": "请重试；若持续失败，请检查后端运行状态。已找到的片段仍可查看。"})
 
@@ -236,9 +227,9 @@ def query_knowledge(request: KnowledgeRequest):
 
 
 @app.get("/api/knowledge/source/{source_id}")
-def knowledge_source(source_id: str):
+def knowledge_source(source_id: str, http: Request):
     try:
-        return knowledge_core().read_source(source_id)
+        return knowledge_core().read_source(source_id, tenant=principal(http).tenant)
     except (FileNotFoundError, KeyError, ValueError):
         return error_response(404, "SOURCE_NOT_FOUND", "该原文已不在当前读取范围内，或文件已经移动。请重新检索。")
     except Exception:

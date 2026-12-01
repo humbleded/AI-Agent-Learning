@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
+import { apiFetch, isGuest } from '../lib/auth';
+import ReadOnlyNotice from '../components/ReadOnlyNotice.vue';
 import MarkdownText from "../components/MarkdownText.vue";
 
 type Kind = "choice" | "short" | "scenario";
@@ -72,7 +74,7 @@ class PracticeRequestError extends Error {
 }
 async function post<T>(path: string, body: object): Promise<T> {
   controller = new AbortController();
-  const response = await fetch("/api/practice/" + path, {
+  const response = await apiFetch("/api/practice/" + path, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body), signal: controller.signal,
   });
@@ -145,7 +147,8 @@ function optionStatus(turn: Turn, index: number) {
     <div class="page-intro">
       <div><h1>知识练习</h1><p>输入刚学的主题，自己作答后逐题看解析。作答仅供本次自练，离开本页或刷新会清空。实作与课程验收请回到学习项目，在 Codex 中继续。</p></div>
     </div>
-    <form class="setup panel" @submit.prevent="generate()">
+    <ReadOnlyNotice v-if="isGuest" detail="登录账号后可按主题生成点选题、简答题或场景题，并在作答后查看解析。" />
+    <form v-else class="setup panel" @submit.prevent="generate()">
       <label for="practice-topic">练什么
         <input id="practice-topic" v-model="topic" maxlength="160" required placeholder="例如：Agent 调用工具失败后该怎样处理" />
       </label>

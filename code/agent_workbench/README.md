@@ -2,7 +2,11 @@
 
 把课程里做出来的 Agent 和 RAG 核心接到同一个 Vue 3 + FastAPI 界面里，直接看输入、每一步运行过程和最终输出。
 
-## 当前已接入模块
+## v2 产品工作区
+
+登录入口为 `/login`。访客可查询公开资料，登录账号可按租户导入、检索、管理个人记忆、运行可恢复的人工审批并查看请求记录。启动方式、接口和发布证据见[产品总览](../../docs/knowledge-notes/00-AI工作台演进总览与面试高频追问清单.md)与[部署复盘](../../docs/knowledge-notes/04-量化评估可观测与云端部署复盘.md)。
+
+## 升级前的教学基线
 
 - **我的知识库（`/studio`）**：只读 `WORKBENCH_VAULT_ROOT`（本机默认 `D:/AI-Knowledge`）下的 `02-Concepts`、`03-Courses`、`05-Papers`，通过 LangChain BM25 + DeepSeek 搜索笔记并附带原文出处（单次最多检索 2 次，每次最多 4 片段）。提供任务指挥台（`cockpit`）、知识研究工作室（`research`，默认）和可视流程画布（`canvas`）三种模式，刷新清空页内问答。
 - **知识练习（`/practice`）**：基于同一组允许目录，按主题即时生成点选题、简答题或两轮排查场景题，用于平时保手感自测（不影响正式课程进度）。
@@ -10,7 +14,7 @@
 - **故障诊断（`/incidents`）**：运行已通过验收的 `stage8` 故障诊断 LangGraph 核心，支持真实 DeepSeek 流式节点展示与安全停止场景。
 - **模式与外观**：`/gallery`（工作模式切换）、`/themes`（配色切换，仅存浏览器 `localStorage`）。
 
-## 本地启动
+## 教学基线的本地启动
 
 在仓库根目录开两个 PowerShell 终端：
 
@@ -50,7 +54,7 @@ deploy/   腾讯云 Docker + Nginx + Jenkins 发布脚本（详见 deploy/README
 | `POST /api/practice/questions` | 按主题与题型生成一道练习题 |
 | `POST /api/practice/answers` | 提交作答并返回逐项解析或下一轮场景观察 |
 
-## 云端部署与本地验证
+## 教学基线的云端部署与本地验证
 
 公网部署采用独立 Nginx 网关 + 双前端实例（`web` / `web-replica`）+ 双后端实例（`api` / `api-reader`）+ Jenkins 双执行位并行构建，完整运维命令见 [deploy/README.md](deploy/README.md) 与知识库云端部署手册。
 

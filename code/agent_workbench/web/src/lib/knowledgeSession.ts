@@ -1,3 +1,4 @@
+import { apiFetch, knowledgeInput } from './auth';
 import { ref } from "vue";
 import { consumeEvents, getJson } from "./api";
 
@@ -19,6 +20,7 @@ export interface KnowledgeStatus {
   available: boolean;
   candidate_count?: number;
   file_count: number;
+  stored_document_count: number;
   scopes?: string[];
   skipped_count?: number;
   limits?: {
@@ -121,10 +123,10 @@ async function ask() {
   submittedQuestion.value = input;
   let terminal = false;
   try {
-    const response = await fetch("/api/knowledge/stream", {
+    const response = await apiFetch("/api/knowledge/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question: input }),
+      body: JSON.stringify(knowledgeInput(input)),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));

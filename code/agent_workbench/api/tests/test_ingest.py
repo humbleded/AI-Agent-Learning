@@ -7,6 +7,7 @@
 
 from collections import defaultdict
 from copy import deepcopy
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -22,10 +23,16 @@ import tiktoken
 
 
 @pytest.fixture(scope="session")
-def tokenizer_cache():
-    # 新环境首次可下载公开编码表；准备完成后，真实文档解析/切分必须离线。
-    # 编码表不是模型权重，不发送文档；已有缓存时无需联网。
-    tiktoken.get_encoding("cl100k_base")
+def tokenizer_cache(tmp_path_factory):
+    # Upstream verifies the BPE table's SHA-256 before parsing. Use its URL-based cache key.
+    table = gzip.decompress((Path(__file__).parent / "fixtures/cl100k_base.tiktoken.gz").read_bytes())
+    url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+    directory = tmp_path_factory.mktemp("offline-tokenizer")
+    (directory / hashlib.sha1(url.encode()).hexdigest()).write_bytes(table)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TIKTOKEN_CACHE_DIR", str(directory))
+        tiktoken.get_encoding("cl100k_base")
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -214,6 +221,52 @@ def test_real_three_format_graph_preserves_content_versions_and_pdf_provenance(c
         for part in marked_parts:
             supporting_items = [real_items[item["self_ref"]] for item in part.metadata["dl_meta"]["doc_items"]]
             assert any(marker in getattr(item, "text", "") and any(prov.page_no == page_no for prov in item.prov) for item in supporting_items)
+
+
+def test_failed_replacements_preserve_previous_cards_and_chunks(core, monkeypatch, tmp_path):
+    paths = [tmp_path / name for name in ("empty.md", "broken.pdf", "good.txt")]
+    paths[0].write_text("Keep empty document history.", encoding="utf-8")
+    paths[1].write_bytes(core.SAMPLE_PATH.with_name("handover.pdf").read_bytes())
+    paths[2].write_text("First version.", encoding="utf-8")
+    for path in paths:
+        monkeypatch.setitem(core.DOCUMENT_CATALOG, str(path),
+                            {"tenant": "isolated", "document_id": path.stem, "title": path.stem, "version": "1"})
+    graph = core.build_ingest_graph()
+    state = {"file_path": list(map(str, paths)), "documents": []}
+    graph.invoke(state)
+    previous = [core.read_document_record("isolated", path.stem) for path in paths]
+    paths[0].write_text(" \n ", encoding="utf-8")
+    paths[1].write_bytes(b"%PDF-1.7 broken file")
+    paths[2].write_text("Healthy replacement.", encoding="utf-8")
+    result = graph.invoke(state)
+    assert [(err["file_name"], err["code"]) for err in result["file_errors"]] == [
+        ("empty.md", "EMPTY_CONTENT"), ("broken.pdf", "PARSE_FAILED")]
+    assert all(err["tenant"] == "isolated" for err in result["file_errors"])
+    for path, card in zip(paths[:2], previous[:2]):
+        assert core.read_document_record("isolated", path.stem) == card
+        assert all(core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR)).mget(card["chunk_ids"]))
+    assert "Healthy replacement." in result["documents"][0].page_content
+    assert core.read_document_record("isolated", "good") != previous[2]
+
+
+def test_interrupted_replacement_resumes_pending_deletions(core, monkeypatch, tmp_path):
+    path = tmp_path / "revision.md"
+    path.write_text("Original configuration", encoding="utf-8")
+    monkeypatch.setitem(core.DOCUMENT_CATALOG, str(path), {"tenant": "r", "document_id": "doc",
+                                                          "title": "revision", "version": "1"})
+    graph = core.build_ingest_graph()
+    state = {"file_path": [str(path)], "documents": []}
+    graph.invoke(state)
+    old_ids = core.read_document_record("r", "doc")["chunk_ids"]
+    path.write_text("Replacement configuration", encoding="utf-8")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(core.LocalFileStore, "mdelete", Mock(side_effect=OSError("interrupted cleanup")))
+        with pytest.raises(OSError, match="interrupted cleanup"):
+            graph.invoke(state)
+    assert core.read_document_record("r", "doc")["pending_delete_ids"] == old_ids
+    graph.invoke(state)
+    assert core.read_document_record("r", "doc")["pending_delete_ids"] == []
+    assert core.create_kv_docstore(core.LocalFileStore(core.STORE_DIR)).mget(old_ids) == [None] * len(old_ids)
 
 
 def test_store_returns_actual_reads_and_persists_without_duplicate_keys(core, monkeypatch):

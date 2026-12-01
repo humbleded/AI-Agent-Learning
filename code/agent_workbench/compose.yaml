@@ -1,15 +1,90 @@
+name: workbench-v2
 services:
-  web:
-    build: ./web
-    ports:
-      - "127.0.0.1:8081:80"
-
+  db:
+    image: ${PGVECTOR_IMAGE:-pgvector/pgvector:pg16}
+    mem_limit: 288m
+    memswap_limit: 288m
+    cpus: 0.5
+    pids_limit: 100
+    environment:
+      POSTGRES_DB: workbench
+      POSTGRES_USER: workbench
+      POSTGRES_PASSWORD: ${WORKBENCH_PG_PASSWORD:?set a random URL-safe password}
+    command: [postgres, -c, shared_buffers=32MB, -c, max_connections=24, -c, maintenance_work_mem=16MB]
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    networks: [storage]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U workbench -d workbench]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  cache:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    mem_limit: 80m
+    memswap_limit: 80m
+    cpus: 0.15
+    pids_limit: 32
+    command: [redis-server, --maxmemory, 40mb, --maxmemory-policy, noeviction, --appendonly, "yes", --appendfsync, everysec]
+    volumes: [redis_data:/data]
+    networks: [storage]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   api:
     build:
       context: ..
       dockerfile: agent_workbench/api/Dockerfile
+    mem_limit: 480m
+    memswap_limit: 480m
+    cpus: 0.8
+    pids_limit: 120
+    init: true
+    environment:
+      WORKBENCH_PRODUCTION: "1"
+      WORKBENCH_DATABASE_URL: postgresql+psycopg://workbench:${WORKBENCH_PG_PASSWORD:?required}@db/workbench
+      WORKBENCH_INCIDENT_POSTGRES_DSN: postgresql://workbench:${WORKBENCH_PG_PASSWORD:?required}@db/workbench
+      WORKBENCH_REDIS_URL: redis://cache:6379/0
+      WORKBENCH_JWT_SECRET: ${WORKBENCH_JWT_SECRET:?set at least 32 random bytes}
+      WORKBENCH_ACCOUNTS_FILE: /run/secrets/accounts.json
+      WORKBENCH_VAULT_ROOT: /vault
+      WORKBENCH_VAULT_TENANT: ${WORKBENCH_VAULT_TENANT:-demo-team}
+      FORWARDED_ALLOW_IPS: "*"
+    env_file:
+      - path: ${WORKBENCH_MODEL_ENV:-.env.models}
+        required: false
     volumes:
-      - ingest_data:/app/code/stage6/engineering_docs_rag/.ingest_store
-
+      - state_data:/var/lib/workbench
+      - type: bind
+        source: ${WORKBENCH_ACCOUNTS_FILE:?supply a readable account file}
+        target: /run/secrets/accounts.json
+        read_only: true
+    networks: [storage, frontend]
+    depends_on:
+      db: {condition: service_healthy}
+      cache: {condition: service_healthy}
+    command: [sh, -ec, "python -m alembic -c agent_workbench/api/alembic.ini upgrade head && python agent_workbench/api/platform_v2.py seed-interview && exec python -m uvicorn main:app --app-dir agent_workbench/api --host 0.0.0.0 --port 8765"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 7s
+      retries: 3
+      start_period: 40s
+  web:
+    build: ./web
+    mem_limit: 48m
+    memswap_limit: 48m
+    cpus: 0.2
+    pids_limit: 48
+    ports: ["127.0.0.1:${WORKBENCH_V2_PORT:-18081}:80"]
+    networks: [frontend]
+    depends_on:
+      api: {condition: service_healthy}
+networks:
+  storage: {internal: true}
+  frontend: {}
 volumes:
-  ingest_data:
+  postgres_data: {}
+  redis_data: {}
+  state_data: {}

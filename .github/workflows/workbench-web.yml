@@ -60,7 +60,7 @@ jobs:
     needs: live
     if: ${{ !cancelled() && (needs.live.result == 'success' || needs.live.result == 'skipped') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       COMPOSE_PROJECT_NAME: workbench-ci
       SHIP: ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.deploy) || (github.event_name == 'push' && vars.WORKBENCH_AUTO_DEPLOY == 'true')) }}
@@ -94,6 +94,23 @@ jobs:
         run: |
           echo "Selected services: $SCOPE"
           printf 'Selected services: **%s**\n' "$SCOPE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Configure disposable CI credentials and validate Compose
+        run: |
+          set -eu
+          pg_password=$(openssl rand -hex 24)
+          signing_key=$(openssl rand -hex 48)
+          echo "::add-mask::$pg_password"
+          echo "::add-mask::$signing_key"
+          # The stack smoke check uses public health. Authenticated regressions create their own users.
+          accounts="$RUNNER_TEMP/workbench-ci-accounts.json"
+          printf '[]\n' > "$accounts"
+          chmod 644 "$accounts"
+          export WORKBENCH_PG_PASSWORD="$pg_password" WORKBENCH_JWT_SECRET="$signing_key"
+          export WORKBENCH_ACCOUNTS_FILE="$accounts" WORKBENCH_V2_PORT=18081
+          for name in WORKBENCH_PG_PASSWORD WORKBENCH_JWT_SECRET WORKBENCH_ACCOUNTS_FILE WORKBENCH_V2_PORT; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+          done
+          docker compose config --quiet
       - name: Build and start only the selected services
         if: steps.plan.outputs.scope != 'none'
         env:
@@ -101,15 +118,34 @@ jobs:
         run: |
           services=("$SCOPE")
           if [[ $SCOPE == both ]]; then services=(web api); fi
-          docker compose up --build --detach --no-deps "${services[@]}"
-      - name: Run the API and incident tests in the built API image
+          if [[ $SCOPE == web ]]; then
+            docker compose up --build --detach --no-deps web
+          else
+            # API migration and guest seeding require both private storage services.
+            docker compose up --build --detach --wait --wait-timeout 240 "${services[@]}"
+          fi
+      - name: Test the production API image with its real databases
         if: steps.plan.outputs.scope == 'api' || steps.plan.outputs.scope == 'both'
         run: |
           docker compose run --rm --no-deps -T \
-            -v "$PWD/api/tests:/app/code/agent_workbench/api/tests:ro" \
-            -v "$PWD/../stage8/incident_change_review_agent/test_incident_graph.py:/app/code/stage8/incident_change_review_agent/test_incident_graph.py:ro" \
-            api python -m pytest -q -p no:cacheprovider \
-            agent_workbench/api/tests stage8/incident_change_review_agent/test_incident_graph.py
+            -v "$PWD/evaluation:/app/code/agent_workbench/evaluation:ro" -e PYTHONPATH=/app/code/agent_workbench/api \
+            api python agent_workbench/evaluation/check_rag_storage.py
+      - name: Run offline API, graph, ingestion and evaluation regressions in a disposable test container
+        if: steps.plan.outputs.scope == 'api' || steps.plan.outputs.scope == 'both'
+        run: |
+          image=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q api)")
+          # Keep the historical Docling tests and CPU-only test dependencies out of the published image.
+          docker run --rm --user 0:0 --workdir /suite -v "$PWD/..:/suite:ro" \
+            -e PYTHONPATH=/suite/agent_workbench/api -e WORKBENCH_STATE_DIR=/tmp/workbench-state \
+            -e WORKBENCH_DATA_DIR=/tmp/workbench-data "$image" sh -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1
+              python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.14.0+cpu torchvision==0.29.0+cpu
+              python -m pip install --no-cache-dir -r agent_workbench/api/requirements.txt
+              python -m pip check
+              python -m pytest -q -p no:cacheprovider agent_workbench/api/tests stage8/incident_change_review_agent/test_incident_graph.py
+              python agent_workbench/evaluation/run.py --check --output /tmp/workbench-evaluation.json
+            '
       - name: Verify the selected services
         if: steps.plan.outputs.scope != 'none'
         env:
@@ -118,7 +154,7 @@ jobs:
           if [[ $SCOPE == api ]]; then
             docker compose exec -T api python - http://127.0.0.1:8765 --only api < deploy/check-workbench.py
           else
-            python3 deploy/check-workbench.py http://127.0.0.1:8081 --only "$SCOPE"
+            python3 deploy/check-workbench.py "http://127.0.0.1:$WORKBENCH_V2_PORT" --only "$SCOPE"
           fi
       - name: Package the checked images
         if: env.SHIP == 'true' && steps.plan.outputs.scope != 'none'
@@ -154,7 +190,7 @@ jobs:
         run: docker compose logs --no-color --tail 60
       - name: Stop CI containers
         if: always() && steps.plan.outputs.scope != '' && steps.plan.outputs.scope != 'none'
-        run: docker compose down
+        run: docker compose down --volumes
 
   deploy:
     name: Deploy the checked release to Tencent Cloud

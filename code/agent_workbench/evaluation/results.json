@@ -1,0 +1,1154 @@
+{
+  "executed_at": "2026-12-01T17:06:09.891866+00:00",
+  "case_version": 1,
+  "case_sha256": "c56fe606440474ae06834c9ea726ace6914d33bc863431a96a5295d4f2ae7585",
+  "environment": {
+    "backend": "sqlite",
+    "embedding_provider": "local:feature-hash-384-v1",
+    "rerank_provider": "local:term-coverage-v1",
+    "dimensions": 384,
+    "vector_search": "exact-cosine",
+    "modes": [
+      "bm25",
+      "hybrid"
+    ],
+    "cache": "memory",
+    "answer_provider": "local:extractive",
+    "incident_provider": "local",
+    "external_model_calls": 0
+  },
+  "summary": {
+    "bm25 首位命中 / 有答案题": "5/5",
+    "bm25 原文支持的引用 / 发出引用": "5/5",
+    "bm25 金标事实相关引用 / 发出引用": "5/5",
+    "bm25 正确拒答 / 无答案题": "2/2",
+    "hybrid 首位命中 / 有答案题": "5/5",
+    "hybrid 原文支持的引用 / 发出引用": "5/5",
+    "hybrid 金标事实相关引用 / 发出引用": "5/5",
+    "hybrid 正确拒答 / 无答案题": "2/2",
+    "记忆关闭 / 开启时的目标排名": "2 / 1",
+    "单 / 双角色耗时 ms": "2002.441 / 1804.744",
+    "单 / 双角色模型 Token": "0 / 0",
+    "可检查的请求轨迹数": 33
+  },
+  "retrieval": [
+    {
+      "question": "TICKET_PORT",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "原文摘录：工单服务监听 TICKET_PORT，默认值为 8000。 [K1]",
+      "ranked_documents": [
+        "tickets"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "tickets",
+          "claim": "工单服务监听 TICKET_PORT，默认值为 8000。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 31.387,
+      "trace_id": "d4ce75b1208044848cec69651b25aef4",
+      "expected": "tickets",
+      "fact": "8000",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "lease_id",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "原文摘录：导入任务依靠 lease_id 认领，过期后重新排队。 [K1]",
+      "ranked_documents": [
+        "leases"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "leases",
+          "claim": "导入任务依靠 lease_id 认领，过期后重新排队。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 18.294,
+      "trace_id": "903bb7c42382469cbdf443257085d185",
+      "expected": "leases",
+      "fact": "重新排队",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "idempotency_key",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "原文摘录：重复审批使用 idempotency_key，同键同决定返回第一次结果。 [K1]",
+      "ranked_documents": [
+        "approval"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "approval",
+          "claim": "重复审批使用 idempotency_key，同键同决定返回第一次结果。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 17.589,
+      "trace_id": "7ef037d093184fccbadfa7e1f1769fd9",
+      "expected": "approval",
+      "fact": "第一次结果",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "latency_p95",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "原文摘录：延迟告警看 latency_p95，阈值为 250 毫秒。 [K1]",
+      "ranked_documents": [
+        "metrics"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "metrics",
+          "claim": "延迟告警看 latency_p95，阈值为 250 毫秒。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 17.56,
+      "trace_id": "d744cf8bf1c84c1f8773becc7eae7ab4",
+      "expected": "metrics",
+      "fact": "250",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "鸢尾",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "原文摘录：鸢尾项目的轮值代号 IRIS_VIOLET。 [K1]",
+      "ranked_documents": [
+        "iris"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "iris",
+          "claim": "鸢尾项目的轮值代号 IRIS_VIOLET。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 15.301,
+      "trace_id": "47abab60eced4f89a132c4ca7d810532",
+      "expected": "iris",
+      "fact": "IRIS_VIOLET",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "lunar_geology",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "在本次允许检索的资料中没有找到足够依据，暂时无法回答。请补充资料或换一个更具体的问题。",
+      "ranked_documents": [],
+      "citations": [],
+      "refused": true,
+      "reason": "INSUFFICIENT_EVIDENCE",
+      "tokens": 0,
+      "elapsed_ms": 19.187,
+      "trace_id": "af1bed6639054dd09f3b6f45ecadf62a",
+      "expected": null,
+      "fact": null,
+      "gold_rank": null,
+      "correct_refusal": true
+    },
+    {
+      "question": "xylophone_zebra",
+      "mode": "bm25",
+      "use_memory": false,
+      "answer": "在本次允许检索的资料中没有找到足够依据，暂时无法回答。请补充资料或换一个更具体的问题。",
+      "ranked_documents": [],
+      "citations": [],
+      "refused": true,
+      "reason": "INSUFFICIENT_EVIDENCE",
+      "tokens": 0,
+      "elapsed_ms": 17.284,
+      "trace_id": "606168878f46454e8873cc4ebafc69ba",
+      "expected": null,
+      "fact": null,
+      "gold_rank": null,
+      "correct_refusal": true
+    },
+    {
+      "question": "TICKET_PORT",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：工单服务监听 TICKET_PORT，默认值为 8000。 [K1]",
+      "ranked_documents": [
+        "tickets"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "tickets",
+          "claim": "工单服务监听 TICKET_PORT，默认值为 8000。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 16.193,
+      "trace_id": "ce8d127088a24590b736da94afe4469b",
+      "expected": "tickets",
+      "fact": "8000",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "lease_id",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：导入任务依靠 lease_id 认领，过期后重新排队。 [K1]",
+      "ranked_documents": [
+        "leases"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "leases",
+          "claim": "导入任务依靠 lease_id 认领，过期后重新排队。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 18.952,
+      "trace_id": "2b35d043b5f14e01bd94319ef2217b07",
+      "expected": "leases",
+      "fact": "重新排队",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "idempotency_key",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：重复审批使用 idempotency_key，同键同决定返回第一次结果。 [K1]",
+      "ranked_documents": [
+        "approval"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "approval",
+          "claim": "重复审批使用 idempotency_key，同键同决定返回第一次结果。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 18.478,
+      "trace_id": "894a54b06f00475498bfbd8237711a7c",
+      "expected": "approval",
+      "fact": "第一次结果",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "latency_p95",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：延迟告警看 latency_p95，阈值为 250 毫秒。 [K1]",
+      "ranked_documents": [
+        "metrics"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "metrics",
+          "claim": "延迟告警看 latency_p95，阈值为 250 毫秒。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 17.48,
+      "trace_id": "68f258ab80024f2796e8f669c9e6ab05",
+      "expected": "metrics",
+      "fact": "250",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "鸢尾",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：鸢尾项目的轮值代号 IRIS_VIOLET。 [K1]",
+      "ranked_documents": [
+        "iris"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "iris",
+          "claim": "鸢尾项目的轮值代号 IRIS_VIOLET。",
+          "supported_by_original": true,
+          "supports_gold_fact": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 19.351,
+      "trace_id": "f57c3c2098da4d4e994952c0f5d84b7a",
+      "expected": "iris",
+      "fact": "IRIS_VIOLET",
+      "gold_rank": 1,
+      "correct_refusal": null
+    },
+    {
+      "question": "lunar_geology",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "在本次允许检索的资料中没有找到足够依据，暂时无法回答。请补充资料或换一个更具体的问题。",
+      "ranked_documents": [],
+      "citations": [],
+      "refused": true,
+      "reason": "INSUFFICIENT_EVIDENCE",
+      "tokens": 0,
+      "elapsed_ms": 16.976,
+      "trace_id": "4421930745de491faab11f99668aced9",
+      "expected": null,
+      "fact": null,
+      "gold_rank": null,
+      "correct_refusal": true
+    },
+    {
+      "question": "xylophone_zebra",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "在本次允许检索的资料中没有找到足够依据，暂时无法回答。请补充资料或换一个更具体的问题。",
+      "ranked_documents": [],
+      "citations": [],
+      "refused": true,
+      "reason": "INSUFFICIENT_EVIDENCE",
+      "tokens": 0,
+      "elapsed_ms": 16.974,
+      "trace_id": "2bacc83d24984a42bef0f22065c9a099",
+      "expected": null,
+      "fact": null,
+      "gold_rank": null,
+      "correct_refusal": true
+    }
+  ],
+  "memory": [
+    {
+      "question": "轮值代号",
+      "mode": "hybrid",
+      "use_memory": false,
+      "answer": "原文摘录：鸢尾项目的轮值代号 IRIS_VIOLET。 [K1]\n原文摘录：雪松项目的轮值代号 CEDAR_GREEN。 [K2]",
+      "ranked_documents": [
+        "iris",
+        "cedar"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "iris",
+          "claim": "鸢尾项目的轮值代号 IRIS_VIOLET。",
+          "supported_by_original": true
+        },
+        {
+          "marker": "K2",
+          "document": "cedar",
+          "claim": "雪松项目的轮值代号 CEDAR_GREEN。",
+          "supported_by_original": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 18.186,
+      "trace_id": "49f4a9fa9e4f47c58a41a7bc8fa206c4",
+      "target_rank": 2,
+      "answer_includes_expected_fact": true
+    },
+    {
+      "question": "轮值代号",
+      "mode": "hybrid",
+      "use_memory": true,
+      "answer": "原文摘录：雪松项目的轮值代号 CEDAR_GREEN。 [K1]\n原文摘录：鸢尾项目的轮值代号 IRIS_VIOLET。 [K2]",
+      "ranked_documents": [
+        "cedar",
+        "iris"
+      ],
+      "citations": [
+        {
+          "marker": "K1",
+          "document": "cedar",
+          "claim": "雪松项目的轮值代号 CEDAR_GREEN。",
+          "supported_by_original": true
+        },
+        {
+          "marker": "K2",
+          "document": "iris",
+          "claim": "鸢尾项目的轮值代号 IRIS_VIOLET。",
+          "supported_by_original": true
+        }
+      ],
+      "refused": false,
+      "reason": null,
+      "tokens": 0,
+      "elapsed_ms": 24.294,
+      "trace_id": "90cb84cffc094dff94fe594aaf2fd491",
+      "target_rank": 1,
+      "answer_includes_expected_fact": true
+    }
+  ],
+  "incidents": {
+    "single": {
+      "metrics": {
+        "elapsed_ms": 2002.441,
+        "tokens": 0,
+        "tool_calls": 3,
+        "handoffs": 0
+      },
+      "trace": [
+        {
+          "kind": "tool",
+          "name": "service_logs",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 5.325
+        },
+        {
+          "kind": "tool",
+          "name": "config_snapshot",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 3.139
+        },
+        {
+          "kind": "tool",
+          "name": "health_status",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 3.245
+        },
+        {
+          "role": "diagnostician",
+          "kind": "agent",
+          "elapsed_ms": 2002.441,
+          "tokens": 0,
+          "outcome": "ok"
+        },
+        {
+          "role": "human",
+          "kind": "approval",
+          "outcome": "approve"
+        }
+      ],
+      "history": [
+        "running",
+        "pending",
+        "completed"
+      ],
+      "decision": "approve",
+      "identical_replay": true,
+      "recorded_decisions": 1
+    },
+    "multi": {
+      "metrics": {
+        "elapsed_ms": 1804.744,
+        "tokens": 0,
+        "tool_calls": 3,
+        "handoffs": 1
+      },
+      "trace": [
+        {
+          "kind": "tool",
+          "name": "service_logs",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 4.622
+        },
+        {
+          "kind": "tool",
+          "name": "config_snapshot",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 3.41
+        },
+        {
+          "kind": "tool",
+          "name": "health_status",
+          "outcome": "ok",
+          "source": "bundled_demo",
+          "elapsed_ms": 3.229
+        },
+        {
+          "role": "collector",
+          "kind": "agent",
+          "elapsed_ms": 1804.73,
+          "tokens": 0,
+          "outcome": "ok"
+        },
+        {
+          "role": "reviewer",
+          "kind": "agent",
+          "elapsed_ms": 0.014,
+          "tokens": 0,
+          "outcome": "ok"
+        },
+        {
+          "role": "human",
+          "kind": "approval",
+          "outcome": "edit"
+        }
+      ],
+      "history": [
+        "running",
+        "reviewing",
+        "pending",
+        "completed"
+      ],
+      "decision": "edit",
+      "identical_replay": true,
+      "recorded_decisions": 1
+    },
+    "no_signals": {
+      "status": "stopped",
+      "stop_reason": "evidence_insufficient",
+      "metrics": {
+        "elapsed_ms": 0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "handoffs": 0
+      }
+    },
+    "step_limit": {
+      "status": "stopped",
+      "stop_reason": "max_steps_reached",
+      "metrics": {
+        "elapsed_ms": 0,
+        "tokens": 0,
+        "tool_calls": 0,
+        "handoffs": 0
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "a4cf31e54dad4b13828799b521646e67",
+      "started_at": "2026-12-01T17:06:09.747014+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs",
+      "status": 201,
+      "elapsed_ms": 19.71
+    },
+    {
+      "id": "150e849800724cb8810a79b7621ed177",
+      "started_at": "2026-12-01T17:06:09.717535+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs",
+      "status": 201,
+      "elapsed_ms": 22.32
+    },
+    {
+      "id": "5cc24be8fb704bdcb68336a049b45f98",
+      "started_at": "2026-12-01T17:06:09.696506+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/history",
+      "status": 200,
+      "elapsed_ms": 13.4
+    },
+    {
+      "id": "3ac274fe11ce484dabb2a761a56cf60f",
+      "started_at": "2026-12-01T17:06:09.675233+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/resume",
+      "status": 200,
+      "elapsed_ms": 13.63
+    },
+    {
+      "id": "38d9335e6576408dac6bb3d369ee1ca9",
+      "started_at": "2026-12-01T17:06:09.643339+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/resume",
+      "status": 200,
+      "elapsed_ms": 23.8
+    },
+    {
+      "id": "ae120aab6a264af292b5b7c0ffb7f26b",
+      "started_at": "2026-12-01T17:06:07.804738+00:00",
+      "spans": [
+        {
+          "kind": "tool",
+          "name": "service_logs",
+          "elapsed_ms": 4.6,
+          "source_ids": [
+            "service_logs"
+          ]
+        },
+        {
+          "kind": "tool",
+          "name": "config_snapshot",
+          "elapsed_ms": 3.4,
+          "source_ids": [
+            "config_snapshot"
+          ]
+        },
+        {
+          "kind": "tool",
+          "name": "health_status",
+          "elapsed_ms": 3.22,
+          "source_ids": [
+            "health_status"
+          ]
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/incidents/runs",
+      "status": 201,
+      "elapsed_ms": 1829.89
+    },
+    {
+      "id": "ff771f157d3a4e5b9be7a635c318934b",
+      "started_at": "2026-12-01T17:06:07.779554+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/history",
+      "status": 200,
+      "elapsed_ms": 15.57
+    },
+    {
+      "id": "d524ef58df0c46cca03f848548d3294e",
+      "started_at": "2026-12-01T17:06:07.757711+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/resume",
+      "status": 200,
+      "elapsed_ms": 13.54
+    },
+    {
+      "id": "b65b68fcc10b4dd7a8225b66bb4ff583",
+      "started_at": "2026-12-01T17:06:07.719720+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/incidents/runs/{run_id}/resume",
+      "status": 200,
+      "elapsed_ms": 29.47
+    },
+    {
+      "id": "b408bbf309334d64bd69757e9b24452a",
+      "started_at": "2026-12-01T17:06:05.651384+00:00",
+      "spans": [
+        {
+          "kind": "tool",
+          "name": "service_logs",
+          "elapsed_ms": 5.3,
+          "source_ids": [
+            "service_logs"
+          ]
+        },
+        {
+          "kind": "tool",
+          "name": "config_snapshot",
+          "elapsed_ms": 3.12,
+          "source_ids": [
+            "config_snapshot"
+          ]
+        },
+        {
+          "kind": "tool",
+          "name": "health_status",
+          "elapsed_ms": 3.23,
+          "source_ids": [
+            "health_status"
+          ]
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/incidents/runs",
+      "status": 201,
+      "elapsed_ms": 2058.83
+    },
+    {
+      "id": "90cb84cffc094dff94fe594aaf2fd491",
+      "started_at": "2026-12-01T17:06:05.503387+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.69,
+          "source_ids": [
+            "16c749089b2e030c0606ad5a",
+            "0a26070ec12dc87d9e604c98"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.08,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 16.09
+    },
+    {
+      "id": "49f4a9fa9e4f47c58a41a7bc8fa206c4",
+      "started_at": "2026-12-01T17:06:05.485713+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.62,
+          "source_ids": [
+            "0a26070ec12dc87d9e604c98",
+            "16c749089b2e030c0606ad5a"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.05,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 9.6
+    },
+    {
+      "id": "09bcaecc4651468da2dc02041540df83",
+      "started_at": "2026-12-01T17:06:05.468410+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/memory",
+      "status": 201,
+      "elapsed_ms": 9.88
+    },
+    {
+      "id": "2bacc83d24984a42bef0f22065c9a099",
+      "started_at": "2026-12-01T17:06:05.450826+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.43,
+          "source_ids": []
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.0,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.8
+    },
+    {
+      "id": "4421930745de491faab11f99668aced9",
+      "started_at": "2026-12-01T17:06:05.433866+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.12,
+          "source_ids": []
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.0,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 9.24
+    },
+    {
+      "id": "f57c3c2098da4d4e994952c0f5d84b7a",
+      "started_at": "2026-12-01T17:06:05.414814+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.8,
+          "source_ids": [
+            "0a26070ec12dc87d9e604c98"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.04,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 11.38
+    },
+    {
+      "id": "68f258ab80024f2796e8f669c9e6ab05",
+      "started_at": "2026-12-01T17:06:05.396871+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.29,
+          "source_ids": [
+            "dd7a223c2c6258339d48dc10"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.04,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 9.28
+    },
+    {
+      "id": "894a54b06f00475498bfbd8237711a7c",
+      "started_at": "2026-12-01T17:06:05.378536+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.62,
+          "source_ids": [
+            "f99a8630ff43c14ae758a71a"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.05,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 10.22
+    },
+    {
+      "id": "2b35d043b5f14e01bd94319ef2217b07",
+      "started_at": "2026-12-01T17:06:05.359825+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 3.19,
+          "source_ids": [
+            "b4f4546727446f7d78a99e16"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.04,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 10.28
+    },
+    {
+      "id": "ce8d127088a24590b736da94afe4469b",
+      "started_at": "2026-12-01T17:06:05.343285+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 2.62,
+          "source_ids": [
+            "2c36736c53258a8d99e060b2"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.03,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.73
+    },
+    {
+      "id": "606168878f46454e8873cc4ebafc69ba",
+      "started_at": "2026-12-01T17:06:05.326328+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.58,
+          "source_ids": []
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.0,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.96
+    },
+    {
+      "id": "af1bed6639054dd09f3b6f45ecadf62a",
+      "started_at": "2026-12-01T17:06:05.307003+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.96,
+          "source_ids": []
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.0,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.95
+    },
+    {
+      "id": "47abab60eced4f89a132c4ca7d810532",
+      "started_at": "2026-12-01T17:06:05.291274+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.78,
+          "source_ids": [
+            "0a26070ec12dc87d9e604c98"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.03,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 7.48
+    },
+    {
+      "id": "d744cf8bf1c84c1f8773becc7eae7ab4",
+      "started_at": "2026-12-01T17:06:05.274244+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.41,
+          "source_ids": [
+            "dd7a223c2c6258339d48dc10"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.05,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.24
+    },
+    {
+      "id": "7ef037d093184fccbadfa7e1f1769fd9",
+      "started_at": "2026-12-01T17:06:05.256956+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.71,
+          "source_ids": [
+            "f99a8630ff43c14ae758a71a"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.03,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 8.96
+    },
+    {
+      "id": "903bb7c42382469cbdf443257085d185",
+      "started_at": "2026-12-01T17:06:05.238651+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 1.48,
+          "source_ids": [
+            "b4f4546727446f7d78a99e16"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.04,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 9.19
+    },
+    {
+      "id": "d4ce75b1208044848cec69651b25aef4",
+      "started_at": "2026-12-01T17:06:05.208107+00:00",
+      "spans": [
+        {
+          "kind": "retrieval",
+          "name": "knowledge.extractive_search",
+          "elapsed_ms": 4.05,
+          "source_ids": [
+            "2c36736c53258a8d99e060b2"
+          ]
+        },
+        {
+          "kind": "model",
+          "name": "knowledge.local_extract",
+          "elapsed_ms": 0.41,
+          "tokens": 0
+        }
+      ],
+      "error": null,
+      "endpoint": "/api/knowledge/stream",
+      "status": 200,
+      "elapsed_ms": 19.59
+    },
+    {
+      "id": "2039d1e3e1b8463c904298d625ea8676",
+      "started_at": "2026-12-01T17:06:05.191326+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 5.8
+    },
+    {
+      "id": "88f67130aeed4def92bbf4eaded11230",
+      "started_at": "2026-12-01T17:06:05.168089+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 5.97
+    },
+    {
+      "id": "5d662f75a4da41059aba7c058f85516f",
+      "started_at": "2026-12-01T17:06:05.129371+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 6.55
+    },
+    {
+      "id": "21e3355429b04db8bb082c631aad8806",
+      "started_at": "2026-12-01T17:06:05.106902+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 5.43
+    },
+    {
+      "id": "e8b3d7802b3d4f27b3c7a5a2e96ffd61",
+      "started_at": "2026-12-01T17:06:05.083138+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 6.53
+    },
+    {
+      "id": "9b3b2054521a4719ae03a682daf4bdba",
+      "started_at": "2026-12-01T17:06:04.524448+00:00",
+      "spans": [],
+      "error": null,
+      "endpoint": "/api/knowledge/source/{source_id}",
+      "status": 200,
+      "elapsed_ms": 537.32
+    }
+  ],
+  "regression_failures": []
+}

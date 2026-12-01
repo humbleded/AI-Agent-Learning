@@ -12,8 +12,9 @@ import {
   PanelsTopLeft,
 } from "@lucide/vue";
 import { getJson, type Health } from "../lib/api";
+import { isGuest } from "../lib/auth";
 const health = ref<Health | null>(null);
-const knowledge = ref<{ available: boolean; file_count: number } | null>(null);
+const knowledge = ref<{ available: boolean; file_count: number; stored_document_count: number } | null>(null);
 onMounted(async () => {
   try {
     health.value = await getJson<Health>("/api/health");
@@ -36,23 +37,22 @@ onMounted(async () => {
       <h1>让学到的能力，真正运行起来。</h1>
       <p>你的 Agent 项目在这里汇合。从输入资料，到看到每一步处理和最终结果。</p>
     </div>
-    <span class="subtle-pill">本地学习工作台</span>
+    <span class="subtle-pill">{{ isGuest ? '公开只读工作台' : '学习工作台' }}</span>
   </div>
   <section class="hero-panel">
     <div class="hero-copy">
       <span class="hero-tag"
         ><i></i>
         {{
-          knowledge?.available ? "你的知识库，已经连接" : "让项目连接你的知识"
+          knowledge?.available ? (isGuest ? "公开资料已连接" : "你的知识库，已经连接") : "知识库连接待确认"
         }}</span
       >
       <h2>把积累的知识，<br />变成此刻的答案。</h2>
       <p>
-        从自己的笔记开始提问，观察 Agent
-        怎样查找资料、组织回答，并回到原文核对依据。
+        {{ isGuest ? "从公开样本开始提问，查看检索过程，并回到原文核对依据。" : "从自己的笔记开始提问，观察 Agent 怎样查找资料、组织回答，并回到原文核对依据。" }}
       </p>
-      <RouterLink to="/studio" class="primary-link"
-        >问问我的知识库 <ArrowRight :size="17"
+      <RouterLink :to="isGuest ? '/knowledge' : '/studio'" class="primary-link"
+        >{{ isGuest ? "公开知识问答" : "问问我的知识库" }} <ArrowRight :size="17"
       /></RouterLink>
     </div>
     <div class="hero-flow">
@@ -80,21 +80,21 @@ onMounted(async () => {
     </div>
   </section>
   <div class="section-heading">
-    <h2>我的项目</h2>
+    <h2>{{ isGuest ? '工作台项目' : '我的项目' }}</h2>
     <span>一个入口，持续接入新的能力</span>
   </div>
   <div class="project-grid">
-    <RouterLink to="/studio" class="project-card">
+    <RouterLink :to="isGuest ? '/knowledge' : '/studio'" class="project-card">
       <div class="project-card-top">
         <span class="project-icon teal"><Search :size="25" /></span
         ><ElTag effect="plain">{{
           knowledge?.available
-            ? `${knowledge.file_count} 份笔记`
+            ? (isGuest ? `${knowledge.stored_document_count} 份公开资料` : `${knowledge.file_count} 份候选笔记`)
             : "连接状态待确认"
         }}</ElTag>
       </div>
-      <h3>我的知识库</h3>
-      <p>让 Agent 从本地笔记中查找资料，显示实际搜索词、答案和原文出处。</p>
+      <h3>{{ isGuest ? '公开知识库' : '我的知识库' }}</h3>
+      <p>查找相关资料，查看实际搜索词、答案和原文出处。</p>
       <div class="project-bottom">
         <span>只读连接 · AI-Knowledge</span><ArrowRight :size="19" />
       </div>

@@ -1,0 +1,170 @@
+from pathlib import Path
+from unittest.mock import Mock
+
+from alembic import command
+from alembic.config import Config
+import pytest
+import sqlalchemy as sa
+
+import rag_providers
+import rag_sources
+from rag_v2 import RagStore, create_engine, get_store
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKBENCH_DATABASE_URL", "sqlite:///" + (tmp_path / "rag.db").as_posix())
+    for key in ("WORKBENCH_REDIS_URL", "WORKBENCH_EMBEDDING_API_KEY", "WORKBENCH_RERANK_API_KEY",
+                "WORKBENCH_MODEL_PRESET", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    return get_store()
+
+
+def test_persistent_tenant_versions_and_cached_results(store):
+    first = store.put_text("red", "manual", "设置", "端口设置 TICKET_PORT=8000")
+    other = store.put_text("blue", "manual", "设置", "只有蓝色租户能读。")
+    assert first != other
+    reopened = RagStore(create_engine(str(store.engine.url)), *rag_providers.providers(True))
+    assert reopened.read_source("red", first)["content"].endswith("8000")
+    with pytest.raises(ValueError, match="source_not_found"):
+        reopened.read_source("blue", first)
+    for mode in ("bm25", "hybrid"):
+        assert store.search("red", "TICKET_PORT", mode)[0]["source_id"] == first
+        assert store.search("blue", "TICKET_PORT", mode) == []
+        assert store.search("red", "nothingmatched987", mode) == []
+    assert store.put_text("red", "manual", "设置", "新设置 TICKET_PORT=8100") == first
+    assert "8100" in store.search("red", "TICKET_PORT")[0]["excerpt"]
+    assert store.counts("red") == (1, 1)
+    store.delete("red", "manual")
+    assert store.search("red", "TICKET_PORT") == []
+    assert store.counts("red") == (0, 0)
+    assert store.counts("blue") == (1, 1)
+
+
+def test_embedding_failure_never_partially_replaces_source(store, monkeypatch):
+    key = store.put_text("t", "doc", "title", "version1")
+    monkeypatch.setattr(store.embedding, "embed", Mock(side_effect=RuntimeError("offline")))
+    with pytest.raises(RuntimeError):
+        store.put_text("t", "doc", "title", "version2")
+    assert store.read_source("t", key)["content"] == "version1"
+
+
+def test_local_vectors_and_reranking_are_real_and_deterministic():
+    e, r = rag_providers.providers(True)
+    a, b, c = e.embed(["端口配置 端口号", "端口配置", "unrelated"])
+    dot = lambda x, y: sum(i*j for i, j in zip(x, y))
+    assert len(a) == 384 and dot(a, a) == pytest.approx(1)
+    assert dot(a, b) > dot(a, c)
+    assert r.rank("端口配置", ["无关文字", "查询端口配置"]) == [1, 0]
+
+
+def test_online_response_validation_and_offline_forcing(monkeypatch):
+    monkeypatch.setenv("WORKBENCH_EMBEDDING_API_KEY", "fixture")
+    monkeypatch.setenv("WORKBENCH_RERANK_API_KEY", "fixture")
+    monkeypatch.setenv("WORKBENCH_RERANK_PROTOCOL", "rerank")
+    e, r = rag_providers.providers()
+    monkeypatch.setattr(e, "post", lambda *args: {"data": [{"index": 0, "embedding": [0.5]}]})
+    with pytest.raises(ValueError, match="dimension"):
+        e.embed(["q"])
+    monkeypatch.setattr(r, "post", lambda *args: {"results": [{"index": 9, "relevance_score": 1.0}]})
+    with pytest.raises(ValueError, match="reranker_index_invalid"):
+        r.rank("q", ["fixture"])
+    assert isinstance(rag_providers.providers(True)[0], rag_providers.FeatureHash)
+
+
+def test_migration_round_trip(monkeypatch, tmp_path):
+    url = "sqlite:///" + (tmp_path / "migration.db").as_posix()
+    monkeypatch.setenv("WORKBENCH_DATABASE_URL", url)
+    cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    command.upgrade(cfg, "head")
+    engine = sa.create_engine(url)
+    assert sorted(sa.inspect(engine).get_table_names()) == ["alembic_version", "rag_chunks", "rag_documents"]
+    command.downgrade(cfg, "base")
+    assert sa.inspect(engine).get_table_names() == ["alembic_version"]
+    engine.dispose()
+
+
+def test_low_memory_samples_reuse_and_file_errors(store, monkeypatch, tmp_path):
+    import shutil
+    for name in rag_sources.SAMPLES:
+        shutil.copyfile(rag_sources.SAMPLE_DIR / name, tmp_path / name)
+    monkeypatch.setattr(rag_sources, "SAMPLE_DIR", tmp_path)
+    first = rag_sources.import_samples("t", offline_only=True)
+    assert first["count"] >= 3 and not first["file_errors"]
+    assert "HANDOVER_READY" in " ".join(r["page_content"] for r in first["documents"])
+    original = rag_sources.sample_parts
+    spy = Mock(wraps=original)
+    monkeypatch.setattr(rag_sources, "sample_parts", spy)
+    assert rag_sources.import_samples("t", offline_only=True) == first
+    spy.assert_not_called()
+    (tmp_path / "handover.pdf").write_bytes(b"%PDF-1.7 corrupt")
+    (tmp_path / "quickstart.md").write_text(" \n", encoding="utf-8")
+    (tmp_path / "config.txt").write_text("REPLACEMENT_MARKER", encoding="utf-8")
+    mixed = rag_sources.import_samples("t", offline_only=True)
+    assert {e["code"] for e in mixed["file_errors"]} == {"EMPTY_CONTENT", "PARSE_FAILED"}
+    assert store.search("t", "HANDOVER_READY", "bm25")
+    assert store.search("t", "REPLACEMENT_MARKER", "bm25")
+    assert store.counts("t")[0] == 3
+
+
+def test_guest_stream_uses_only_scoped_rows_and_zero_online_calls(store, monkeypatch):
+    import importlib.util
+    path = Path(__file__).resolve().parents[3] / "stage6/engineering_docs_rag/knowledge_agent.py"
+    spec = importlib.util.spec_from_file_location("rag_v2_knowledge_test", path)
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+    key = store.put_text("interview", "demo", "公开样例", "端口配置为 8000")
+    store.put_text("private", "demo", "私有", "端口配置为 9000")
+    monkeypatch.setattr(core, "create_model", Mock(side_effect=AssertionError("no model calls")))
+    monkeypatch.setattr(core, "scan_sources", Mock(side_effect=AssertionError("no vault reads")))
+    monkeypatch.setenv("WORKBENCH_EMBEDDING_API_KEY", "fixture")
+    result = list(core.stream_knowledge("端口配置", tenant="interview", mode="hybrid", offline_only=True))[-1]["data"]
+    assert not result["refused"] and result["mode"] == "bm25" and result["tokens"] == 0
+    assert result["sources"][0]["source_id"] == key and "8000" in result["answer"] and "9000" not in str(result)
+    missing = list(core.stream_knowledge("zzzzz", tenant="interview", offline_only=True))[-1]["data"]
+    assert missing["refused"] and missing["reason_code"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_vault_failed_refresh_keeps_snapshot_but_removed_file_loses_access(store, monkeypatch, tmp_path):
+    import importlib.util
+    path = Path(__file__).resolve().parents[3] / "stage6/engineering_docs_rag/knowledge_agent.py"
+    spec = importlib.util.spec_from_file_location("rag_v2_vault_test", path)
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+    monkeypatch.setattr(core, "VAULT_ROOT", tmp_path)
+    folder = tmp_path / "02-Concepts"
+    folder.mkdir()
+    source = folder / "manual.md"
+    source.write_text("PORT=8000", encoding="utf-8")
+    tenant = core.vault_tenant()
+    core.persistent_index(tenant, "bm25", {})
+    source.write_bytes(b"\xff")
+    stats = {}
+    core.persistent_index(tenant, "bm25", stats)
+    assert stats["read_failed_count"] == 1
+    assert core.read_source(core.source_id(source), tenant)["content"] == "PORT=8000"
+    source.unlink()
+    with pytest.raises(ValueError, match="source_not_found"):
+        core.read_source(core.source_id(source), tenant)
+    core.persistent_index(tenant, "bm25", {})
+    assert store.counts(tenant) == (0, 0)
+
+
+def test_deepseek_single_key_preset_configures_rerank_and_disables_thinking(monkeypatch):
+    for key in ("WORKBENCH_EMBEDDING_API_KEY", "WORKBENCH_RERANK_API_KEY", "WORKBENCH_RERANK_BASE_URL",
+                "WORKBENCH_RERANK_MODEL", "WORKBENCH_RERANK_PROTOCOL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("WORKBENCH_MODEL_PRESET", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+    e, r = rag_providers.providers()
+    assert isinstance(e, rag_providers.FeatureHash)
+    assert isinstance(r, rag_providers.OnlineRerank)
+    assert r.url == "https://api.deepseek.com/v1" and r.model == "deepseek-flash"
+    captured = []
+    def fake_post(path, payload):
+        captured.append((path, payload))
+        return {"choices": [{"message": {"content": '{"indices": [1, 0]}'}}]}
+    monkeypatch.setattr(r, "post", fake_post)
+    assert r.rank("端口", ["无关", "端口 8000"]) == [1, 0]
+    assert captured[0][0] == "/chat/completions" and captured[0][1]["thinking"] == {"type": "disabled"}
+    assert isinstance(rag_providers.providers(offline_only=True)[1], rag_providers.LocalRerank)

@@ -1,9 +1,13 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { parseWorkspaceMode, preferredMode, rememberWorkspaceMode } from "../lib/workspaceMode";
 
+import { ensureSession } from '../lib/auth';
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
+    {path: '/login', component: () => import('../views/LoginView.vue')},
+    {path: '/library', component: () => import('../views/LibraryView.vue')},
+    {path: '/observability', component: () => import('../views/ObservabilityView.vue')},
     { path: "/", component: () => import("../views/HomeView.vue") },
     { path: "/themes", component: () => import("../views/ThemeGallery.vue") },
     { path: "/gallery", component: () => import("../views/WorkspaceGallery.vue") },
@@ -26,7 +30,9 @@ const router = createRouter({
   ],
 });
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
+  if (to.path === '/login') return;
+  await ensureSession();
   if (to.path === "/studio" && !parseWorkspaceMode(to.query.layout)) {
     return { path: to.path, query: { ...to.query, layout: preferredMode.value }, hash: to.hash, replace: true };
   }

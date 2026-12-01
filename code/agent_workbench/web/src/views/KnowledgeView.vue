@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { apiFetch, isGuest, knowledgeInput } from '../lib/auth';
+import RetrievalOptions from '../components/RetrievalOptions.vue';
+import { computed, onMounted, ref } from "vue";
 import {
   Search,
   Sparkles,
@@ -17,6 +19,7 @@ type KnowledgeStatus = {
   available: boolean;
   scopes: string[];
   file_count: number;
+  stored_document_count: number;
   skipped_count: number;
   limits: {
     max_searches: number;
@@ -54,10 +57,12 @@ const submittedQuestion = ref("");
 const sourceDialog = ref<HTMLDialogElement | null>(null);
 const sourceDetail = ref<SourceDetail | null>(null);
 const sourceError = ref("");
-const examples = [
-  "模型发出工具调用请求后，工具由谁真正执行？为什么只会 Tool Calling 还不算多步 Agent？",
-  "LangGraph 第二次调用会自动接着上次的状态吗？如果要求进程重启后继续，还需要什么？",
-];
+const examples = computed(() => isGuest.value
+  ? [{ label: '工单服务的默认端口', question: '工单服务的默认端口是多少？' }]
+  : [
+    { label: '工具调用与 Agent', question: '模型发出工具调用请求后，工具由谁真正执行？为什么只会 Tool Calling 还不算多步 Agent？' },
+    { label: 'LangGraph 如何恢复状态', question: 'LangGraph 第二次调用会自动接着上次的状态吗？如果要求进程重启后继续，还需要什么？' },
+  ]);
 async function refreshStatus() {
   try {
     status.value = await getJson<KnowledgeStatus>("/api/knowledge/status");
@@ -78,10 +83,10 @@ async function ask() {
   submittedQuestion.value = question.value.trim();
   let terminal = false;
   try {
-    const response = await fetch("/api/knowledge/stream", {
+    const response = await apiFetch("/api/knowledge/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question: submittedQuestion.value }),
+      body: JSON.stringify(knowledgeInput(submittedQuestion.value)),
     });
     await consumeEvents(response, (event, data) => {
       if (event === "step") {
@@ -144,8 +149,8 @@ async function openSource(source: Source) {
   <div class="page-intro">
     <div>
       <span class="eyebrow">YOUR KNOWLEDGE · CONNECTED</span>
-      <h1>让你的积累，随问随到。</h1>
-      <p>从你写过的笔记中找到答案，让每个结论都能回到原文。</p>
+      <h1>{{ isGuest ? '公开知识问答' : '让你的积累，随问随到。' }}</h1>
+      <p>{{ isGuest ? '从公开工程样本中查找答案，点击引用编号即可核对原文。' : '从你写过的笔记中找到答案，让每个结论都能回到原文。' }}</p>
     </div>
     <span class="subtle-pill"><BookOpen :size="15" /> AI-Knowledge</span>
   </div>
@@ -153,50 +158,51 @@ async function openSource(source: Source) {
     <div>
       <span class="tiny-dot"></span
       ><strong>{{
-        status?.available ? "本地知识库已连接" : "等待知识库连接"
+        status?.available ? "知识库已连接" : "等待可检索资料"
       }}</strong
-      ><span v-if="status">{{ status.file_count }} 份可检索笔记</span>
+      ><span v-if="status">{{ status.stored_document_count }} 份已入库资料</span>
     </div>
     <ElButton text @click="refreshStatus" :disabled="busy">刷新范围</ElButton>
-    <p>
-      当前读取：概念、课程、论文笔记。README/index.md、个人记忆、复盘、原始收件箱及配置目录不参与检索；课程计划不代表已经掌握。
-    </p>
+    <p v-if="isGuest">公开只读模式。访客共享 24 小时问答额度。</p>
+    <p v-else-if="status?.scopes.length">已授权目录有 {{ status.file_count }} 份候选笔记，查询时同步可读正文。</p>
   </div>
   <div class="knowledge-layout">
     <div class="knowledge-main">
       <section class="panel knowledge-query">
         <div class="panel-heading">
-          <h2><Sparkles :size="19" /> 问问自己的知识库</h2>
+          <h2><Sparkles :size="19" /> {{ isGuest ? '向公开资料提问' : '问问自己的知识库' }}</h2>
           <ElTag size="small" effect="plain">Agent 检索</ElTag>
         </div>
         <label class="field-label" for="knowledge-question"
           >你想从笔记里找到什么？</label
         >
+        <RetrievalOptions />
         <textarea
           id="knowledge-question"
           v-model="question"
           :disabled="busy"
           maxlength="1000"
           rows="4"
-          placeholder="例如：Tool Calling 和多步 Agent 有什么区别？"
+          :placeholder="isGuest ? '例如：工单服务的默认端口是多少？' : '例如：Tool Calling 和多步 Agent 有什么区别？'"
         />
         <div class="knowledge-examples">
           <button
-            v-for="(example, index) in examples"
-            :key="example"
+            v-for="example in examples"
+            :key="example.label"
             :disabled="busy"
-            @click="question = example"
+            @click="question = example.question"
           >
-            {{ index === 0 ? "工具调用与 Agent" : "LangGraph 如何恢复状态" }}
+            {{ example.label }}
             <ArrowUpRight :size="13" />
           </button>
         </div>
-        <p class="field-help knowledge-disclosure">
+        <p v-if="isGuest" class="field-help knowledge-disclosure">按关键词检索公开样本，回答摘自命中的原文。</p>
+        <p v-else class="field-help knowledge-disclosure">
           点击后，问题与命中的少量笔记片段会发送给已配置的 DeepSeek
           生成答案。检索在本机完成，原笔记只读。
         </p>
         <div class="knowledge-submit">
-          <span class="caption">最多 2 次检索 · 每次最多 4 个片段</span
+          <span class="caption">{{ isGuest ? '仅查询公开资料' : '最多 2 次检索 · 每次最多 4 个片段' }}</span
           ><ElButton
             type="primary"
             size="large"
@@ -218,13 +224,17 @@ async function openSource(source: Source) {
       />
       <section v-if="result" class="panel knowledge-answer" aria-live="polite">
         <span class="eyebrow">{{
-          result.refused ? "需要更多资料" : "基于你的笔记"
+          result.refused ? "需要更多资料" : isGuest ? "基于公开原文" : "基于你的笔记"
         }}</span>
         <h2>{{ submittedQuestion }}</h2>
         <MarkdownText :content="result.answer" />
+        <div v-if="result.sources.length" class="knowledge-examples" aria-label="回答引用">
+          <button v-for="source in result.sources" :key="source.citation_id"
+            :title="`查看原文：${source.title}`" @click="openSource(source)">[{{ source.citation_id }}]</button>
+        </div>
         <p class="caption">
           {{ result.search_count }} 次实际检索 ·
-          引用编号对应下方片段；可打开完整原文核对。
+          点击引用编号查看完整原文。
         </p>
       </section>
       <section v-if="sources.length" class="knowledge-sources">
@@ -259,7 +269,7 @@ async function openSource(source: Source) {
         class="panel empty-state knowledge-empty"
       >
         <BookOpen :size="36" />
-        <h3>你写过的笔记，现在可以为你回答。</h3>
+        <h3>{{ isGuest ? '从一个公开样本问题开始' : '你写过的笔记，现在可以为你回答。' }}</h3>
         <p>试试上方的示例。这里会显示真实答案和资料出处。</p>
       </section>
     </div>

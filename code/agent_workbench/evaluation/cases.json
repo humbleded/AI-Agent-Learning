@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "documents": [
+    [
+      "tickets",
+      "工单端口",
+      "工单服务监听 TICKET_PORT，默认值为 8000。"
+    ],
+    [
+      "leases",
+      "任务认领",
+      "导入任务依靠 lease_id 认领，过期后重新排队。"
+    ],
+    [
+      "approval",
+      "审批重试",
+      "重复审批使用 idempotency_key，同键同决定返回第一次结果。"
+    ],
+    [
+      "metrics",
+      "延迟指标",
+      "延迟告警看 latency_p95，阈值为 250 毫秒。"
+    ],
+    [
+      "iris",
+      "鸢尾档案",
+      "鸢尾项目的轮值代号 IRIS_VIOLET。"
+    ],
+    [
+      "cedar",
+      "雪松档案",
+      "雪松项目的轮值代号 CEDAR_GREEN。"
+    ]
+  ],
+  "queries": [
+    {
+      "q": "TICKET_PORT",
+      "doc": "tickets",
+      "fact": "8000"
+    },
+    {
+      "q": "lease_id",
+      "doc": "leases",
+      "fact": "重新排队"
+    },
+    {
+      "q": "idempotency_key",
+      "doc": "approval",
+      "fact": "第一次结果"
+    },
+    {
+      "q": "latency_p95",
+      "doc": "metrics",
+      "fact": "250"
+    },
+    {
+      "q": "鸢尾",
+      "doc": "iris",
+      "fact": "IRIS_VIOLET"
+    },
+    {
+      "q": "lunar_geology",
+      "doc": null
+    },
+    {
+      "q": "xylophone_zebra",
+      "doc": null
+    }
+  ],
+  "memory": {
+    "q": "轮值代号",
+    "content": "雪松 CEDAR_GREEN",
+    "doc": "cedar",
+    "fact": "CEDAR_GREEN"
+  }
+}

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { apiFetch, isGuest } from '../lib/auth';
+import ReadOnlyNotice from '../components/ReadOnlyNotice.vue';
 import { computed, onMounted, ref } from "vue";
 import {
   Play,
@@ -9,6 +11,7 @@ import {
   Workflow,
 } from "@lucide/vue";
 import { consumeEvents, getJson, type Preset } from "../lib/api";
+import IncidentReviews from "../components/IncidentReviews.vue";
 // 切换模块时保留正在接收的运行和结果；刷新整个页面才重新开始。
 defineOptions({ name: "IncidentView" });
 type Update = { node: string; data: unknown; received: string };
@@ -51,14 +54,14 @@ onMounted(async () => {
   }
 });
 async function run() {
-  if (busy.value) return;
+  if (busy.value || isGuest.value) return;
   busy.value = true;
   updates.value = [];
   result.value = null;
   error.value = "";
   let terminalEvent = false;
   try {
-    const response = await fetch("/api/incidents/stream", {
+    const response = await apiFetch("/api/incidents/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ preset_id: selected.value }),
@@ -96,11 +99,13 @@ async function run() {
   <div class="page-intro">
     <div>
       <span class="eyebrow">INCIDENT REVIEW</span>
-      <h1>看见一次诊断的全过程。</h1>
-      <p>真实调用已有工作流；只有后端返回一步，时间线才会增加一步。</p>
+      <h1>故障诊断与变更评审</h1>
+      <p>采集只读证据、对照角色轨迹，在会话中审批变更建议。</p>
     </div>
-    <span class="subtle-pill">已完成的 G8-00 核心</span>
   </div>
+  <ReadOnlyNotice v-if="isGuest" detail="可以查看教学场景的告警与输入样例。登录账号后可运行诊断、查看自己的运行记录或审批建议。" />
+  <IncidentReviews v-else />
+  <details :open="isGuest"><summary>{{ isGuest ? '查看公开诊断场景' : '查看原版流式诊断' }}</summary>
   <div class="execution-grid">
     <section class="panel input-panel">
       <div class="panel-heading">
@@ -134,6 +139,7 @@ async function run() {
         <pre>{{ JSON.stringify(current?.input ?? {}, null, 2) }}</pre>
       </details>
       <ElButton
+        v-if="!isGuest"
         type="primary"
         size="large"
         class="full-width run-button"
@@ -146,7 +152,7 @@ async function run() {
       >
       <p class="caption">当前执行只读诊断，不修改服务配置。</p>
     </section>
-    <section class="panel timeline-panel">
+    <section v-if="!isGuest" class="panel timeline-panel">
       <div class="panel-heading">
         <h2><Activity :size="19" /> 运行过程</h2>
         <span class="counter">{{ updates.length }} 个已收到的步骤</span>
@@ -208,4 +214,6 @@ async function run() {
       </div>
     </section>
   </div>
+  <p v-if="isGuest && error" role="alert">{{ error }}</p>
+  </details>
 </template>

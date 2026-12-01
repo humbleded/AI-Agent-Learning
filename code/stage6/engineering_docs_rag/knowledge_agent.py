@@ -1,17 +1,10 @@
-"""用户授权的知识库查询切片；助手实现，不计入 R6-01/G3 的独立学习证据。
-
-只读三个明确目录，在每次查询时重建内存 BM25 索引。现成 Loader/Splitter/
-Retriever/ChatOpenAI 配合显式 LangGraph；模型实际选择搜索词与是否追加搜索。
-无文件写入、无任意路径工具、无网页/命令执行、无外部向量库。
-组件依据：LangChain ChatOpenAI / LangGraph workflows-agents 官方文档，
-2026-09-08 核验；community 的 TextLoader/BM25 当前固定版本已 sunset。
-"""
-
+"""受范围和预算约束的知识库问答、可追溯引用和租户检索。"""
 from collections.abc import Iterator
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sys
 import re
 import stat
 from typing import TypedDict
@@ -26,6 +19,18 @@ from langchain_openai import ChatOpenAI
 from langchain_text_splitters import MarkdownTextSplitter
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
+
+
+API_DIR = Path(__file__).resolve().parents[2] / "agent_workbench/api"
+if str(API_DIR) not in sys.path:
+    sys.path.insert(0, str(API_DIR))
+
+from rag_sources import import_samples, persist_ingest
+from rag_v2 import get_store
+
+
+def vault_tenant():
+    return os.getenv("WORKBENCH_VAULT_TENANT", "demo-team")
 
 
 VAULT_ROOT = Path(os.environ.get("WORKBENCH_VAULT_ROOT", "D:/AI-Knowledge"))
@@ -99,11 +104,16 @@ def scan_sources() -> tuple[list[Path], int]:
     return selected, skipped
 
 
-def knowledge_status() -> dict:
-    paths, skipped = scan_sources()
+def knowledge_status(tenant=None, *, offline_only=False) -> dict:
+    paths, skipped = scan_sources() if tenant is None or tenant == vault_tenant() else ([], 0)
+    persistent = {}
+    if tenant is not None:
+        store = get_store(offline_only)
+        document_count, chunk_count = store.counts(tenant)
+        persistent = {**store.status(), "stored_document_count": document_count, "stored_chunk_count": chunk_count}
     # 这里只扫描文件；正文是否可读、能否形成片段，要等本次查询实际建立索引。
     # file_count 保留给已有调用方，含义仍为候选文件数。
-    return {"available": bool(paths), "scopes": list(SCOPES), "candidate_count": len(paths),
+    return {**persistent, "available": bool(paths) or bool(persistent.get("stored_document_count")), "scopes": list(SCOPES) if tenant in (None, vault_tenant()) else [], "candidate_count": len(paths),
             "file_count": len(paths), "skipped_count": skipped,
             "limits": {"max_searches": MAX_SEARCHES, "results_per_search": RESULTS_PER_SEARCH,
                        "max_question_chars": MAX_QUESTION_CHARS, "max_file_bytes": MAX_FILE_BYTES}}
@@ -121,9 +131,15 @@ def read_document(path: Path) -> Document:
     return document
 
 
-def read_source(identifier: str) -> dict:
+def read_source(identifier: str, tenant=None) -> dict:
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{24}", identifier):
         raise ValueError("source_not_found")
+    if tenant is not None:
+        store = get_store(offline_only=True)
+        is_vault = identifier in {r["source_id"] for r in store.catalog(tenant, "vault").values()}
+        if is_vault and (tenant != vault_tenant() or not any(source_id(p) == identifier for p in scan_sources()[0])):
+            raise ValueError("source_not_found")
+        return store.read_source(tenant, identifier)
     for path in scan_sources()[0]:
         if source_id(path) == identifier:
             document = read_document(path)
@@ -185,6 +201,56 @@ def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM2
     if not chunks:
         return None
     return BM25Retriever.from_documents(chunks, k=RESULTS_PER_SEARCH, preprocess_func=tokenize)
+
+
+class TenantRetriever:
+    def __init__(self, store, tenant, mode, memory_context=()):
+        self.store, self.tenant, self.mode = store, tenant, mode
+        self.memory_terms = " ".join(str(term)[:160] for term in (memory_context or [])[:4])
+
+    def search(self, query):
+        # Memory only supplies bounded search terms. It never enters the instruction channel.
+        phrase = (query + " " + self.memory_terms).strip()
+        return self.store.search(self.tenant, phrase, self.mode, RESULTS_PER_SEARCH)
+
+
+def persistent_index(tenant, mode, stats, memory_context=None, offline_only=False):
+    store = get_store(offline_only)
+    stats.update(candidate_count=0, skipped_count=0, read_count=0, read_failed_count=0,
+                 empty_count=0, indexed_file_count=0, chunk_count=0)
+    if tenant == vault_tenant() and not offline_only:
+        paths, stats["skipped_count"] = scan_sources()
+        stats["candidate_count"] = len(paths)
+        previous = store.catalog(tenant, "vault")
+        live = set()
+        for path in paths:
+            ident = source_id(path)
+            doc_id = "vault:" + ident
+            live.add(doc_id)
+            try:
+                doc = read_document(path)
+            except (OSError, RuntimeError, UnicodeError, ValueError):
+                stats["read_failed_count"] += 1
+                continue
+            stats["read_count"] += 1
+            body = redact_paths(doc.page_content).strip()
+            if not body:
+                stats["empty_count"] += 1
+                continue
+            fields = {"content_hash": sha256(body.encode()).hexdigest(), "version": "vault-split900-120-v1"}
+            old = previous.get(doc_id)
+            if old and old["input_fields"] == fields and old["provider"] == store.embedding.name:
+                continue
+            split = MarkdownTextSplitter(chunk_size=900, chunk_overlap=120).split_text(body)
+            store.put_parts(tenant, doc_id, doc.metadata["title"], body, split, origin="vault", source_id=ident,
+                            relative_path=doc.metadata["relative_path"], input_fields=fields,
+                            expected_version=old["fingerprint"] if old else None)
+        for retired in previous.keys() - live:
+            store.delete(tenant, retired, expected_version=previous[retired]["fingerprint"])
+    stats["indexed_file_count"], stats["chunk_count"] = store.counts(tenant)
+    if stats["chunk_count"] > MAX_CHUNKS:
+        raise ValueError("knowledge_index_limit")
+    return TenantRetriever(store, tenant, mode, memory_context) if stats["chunk_count"] else None
 
 
 class KnowledgeFailure(RuntimeError):
@@ -263,8 +329,13 @@ def checked_answer(answer: str, sources: list[dict]) -> tuple[str, bool]:
     if not sources:
         return "在本次允许检索的资料中没有找到足够依据，暂时无法回答。请补充资料或换一个更具体的问题。", True
     permitted = {source["citation_id"] for source in sources}
-    citations = set(re.findall(r"\[([A-Za-z]+\d+)\]", answer))
-    if (not answer.strip() or len(answer) > 6000 or not citations or not citations.issubset(permitted)
+    citations = set(re.findall(r"\[([^\[\]]+)\]", answer))
+    residue = re.sub(r"\[K[1-9]\d*\]", "", answer)
+    malformed = any(mark in residue for mark in ("[", "]", "【K", "［K"))
+    paragraphs = [line for line in answer.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    uncited = any(not re.search(r"\[K[1-9]\d*\]", line) for line in paragraphs)
+    if (not answer.strip() or len(answer) > 6000 or not citations or malformed or uncited or not citations.issubset(permitted)
+            or re.search(r"https?://", answer, flags=re.I)
             or re.search(r"\[[^\]]*\]\([^)]*\)", answer)):
         return "本次回答未能提供有效的资料引用，已停止展示未经验证的结论。你可以查看检索到的原文，或换一种问法重试。", True
     return redact_paths(answer.strip()), False
@@ -274,6 +345,8 @@ def search_excerpts(retriever: BM25Retriever, query: str, *, prefer_note_title: 
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
         raise ValueError("invalid_search_query")
     query = redact_paths(query.strip())
+    if isinstance(retriever, TenantRetriever):
+        return retriever.search(query)
     query_tokens = set(tokenize(query)) - {"__empty__"}
     results = retriever.invoke(query)
     if prefer_note_title:
@@ -300,7 +373,12 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
         if sum(len(str(message.content)) for message in state["messages"]) > MAX_CONTEXT_CHARS or len(state["messages"]) > 7:
             raise ValueError("context_budget_exceeded")
         try:
-            response = model.bind_tools([search_knowledge], tool_choice=choice, parallel_tool_calls=False).invoke(state["messages"])
+            from telemetry import span
+            with span("model", "knowledge.answer") as trace:
+                response = model.bind_tools([search_knowledge], tool_choice=choice, parallel_tool_calls=False).invoke(state["messages"])
+                usage = getattr(response, "usage_metadata", None) or {}
+                if "total_tokens" in usage:
+                    trace["tokens"] = usage["total_tokens"]
         except Exception as cause:
             raise KnowledgeFailure("KNOWLEDGE_MODEL_FAILED") from cause
         if not isinstance(response, AIMessage) or response.invalid_tool_calls:
@@ -339,7 +417,10 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
         runs = []
         searches = state["searches"]
         for call in state["messages"][-1].tool_calls:
-            results = search_knowledge.invoke(call["args"])
+            from telemetry import span
+            with span("retrieval", "knowledge.search") as trace:
+                results = search_knowledge.invoke(call["args"])
+                trace["source_ids"] = [r["source_id"] for r in results]
             cards = []
             for result in results:
                 if result["chunk_id"] not in existing:
@@ -375,16 +456,19 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
     return graph.compile()
 
 
-def stream_knowledge(question: str) -> Iterator[dict]:
+def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_context=None, offline_only=False) -> Iterator[dict]:
     try:
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= MAX_QUESTION_CHARS:
             raise ValueError("invalid_question")
-        yield {"event": "step", "data": {"node": "index", "label": "正在读取获准目录并建立本次内存索引"}}
+        if offline_only:
+            mode = "bm25"
+        yield {"event": "step", "data": {"node": "index", "label": "正在准备已授权的资料索引"}}
         # 明确禁用外部 tracing，防止用户已有 LangSmith 环境把知识片段额外上传。
         with tracing_context(enabled=False):
             stats: dict = {}
             try:
-                retriever = build_index(stats)
+                retriever = (build_index(stats) if tenant is None else
+                             persistent_index(tenant, mode, stats, memory_context, offline_only))
             except ValueError as cause:
                 if str(cause) == "knowledge_index_limit":
                     raise
@@ -397,6 +481,28 @@ def stream_knowledge(question: str) -> Iterator[dict]:
                     raise KnowledgeFailure("KNOWLEDGE_READ_FAILED")
                 yield {"event": "final", "data": {"answer": "允许目录中没有可用于检索的正文，暂时无法回答。", "sources": [], "search_count": 0, "refused": True,
                                                   "reason_code": "NO_READABLE_DOCUMENTS", "next_step": "请在页面列出的允许目录中添加有正文的 Markdown 笔记，再刷新状态并查询。"}}
+                return
+            if tenant is not None and (offline_only or not os.getenv("DEEPSEEK_API_KEY")):
+                from telemetry import span
+                with span("retrieval", "knowledge.extractive_search") as trace:
+                    found = retriever.search(redact_paths(question.strip()))
+                    trace["source_ids"] = [r["source_id"] for r in found]
+                cards = [{**{k: v for k, v in result.items() if k != "chunk_id"}, "citation_id": f"K{i}"}
+                         for i, result in enumerate(found, 1)]
+                with span("model", "knowledge.local_extract") as trace:
+                    trace["tokens"] = 0
+                    answer = []
+                    for card in cards:
+                        # Literal quotations cannot introduce clickable links or new citation labels.
+                        quote = re.sub(r"https?://\S+", "（链接已省略）", card["excerpt"])
+                        quote = quote.translate(str.maketrans({"[": "(", "]": ")", "【": "(", "［": "("}))
+                        answer.append("原文摘录：" + " ".join(quote.split())[:240] + " [" + card["citation_id"] + "]")
+                    checked, refused = checked_answer("\n".join(answer), cards)
+                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": cards, "search_count": 1}}
+                yield {"event": "final", "data": {"answer": checked, "sources": cards, "search_count": 1, "refused": refused,
+                        "reason_code": ("INVALID_CITATIONS" if cards else "INSUFFICIENT_EVIDENCE") if refused else None,
+                        "next_step": "请换用资料中的关键词。" if refused else "", "answer_provider": "local:extractive",
+                        "mode": mode, "tokens": 0}}
                 return
             try:
                 model = create_model()

@@ -2,13 +2,16 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import os
 import json
 from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic
 from typing import Annotated, Literal, TypedDict
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from platform_auth import principal
+from telemetry import span
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
@@ -123,7 +126,10 @@ def ask_json(core, instruction, data):
     try:
         model = core.create_model().bind(response_format={"type": "json_object"},
                                          extra_body={"thinking": {"type": "disabled"}, "max_tokens": 2400})
-        response = model.invoke([SystemMessage(content=instruction), HumanMessage(content=payload)])
+        with span("model", "practice.generate") as metric:
+            response = model.invoke([SystemMessage(content=instruction), HumanMessage(content=payload)])
+            usage = getattr(response, "usage_metadata", None) or {}
+            metric["tokens"] = usage.get("total_tokens")
         if response.response_metadata.get("finish_reason") != "stop" or not isinstance(response.content, str):
             raise ValueError("incomplete response")
         result = json.loads(response.content)
@@ -139,6 +145,7 @@ class Turn:
     draft: Draft
     source: dict
     previous: dict | None = None
+    owner: tuple[str, str] = ("", "")
     answer: str | None = None
     result: dict | None = None
     lock: Lock = field(default_factory=Lock)
@@ -162,16 +169,19 @@ class TurnStore:
             self.entries[token] = (now + 1800, turn)
             return token
 
-    def get(self, token):
+    def get(self, token, owner):
         with self.lock:
             entry = self.entries.get(token)
             if entry and entry[0] > monotonic():
+                if entry[1].owner != owner:
+                    raise PracticeError(404, "PRACTICE_NOT_FOUND", "当前账号没有这道题。")
                 return entry[1]
             self.entries.pop(token, None)
         raise PracticeError(422, "PRACTICE_EXPIRED", "这道题已过期，或服务已重新启动。请重新出题。")
 
 
 class AuthorState(TypedDict, total=False):
+    tenant: str
     request: dict
     sources: list[dict]
     draft: Draft
@@ -181,10 +191,16 @@ def make_author(get_core):
     def retrieve(state):
         core = get_core()
         stats = {}
-        index = core.build_index(stats, for_practice=True)
-        if index is None and stats.get("read_failed_count"):
-            raise PracticeError(503, "PRACTICE_SOURCE_FAILED", "资料无法读取，请检查工作台的知识库目录。")
-        sources = core.search_excerpts(index, state["request"]["topic"], prefer_note_title=True) if index is not None else []
+        with span("retrieval", "practice.sources") as metric:
+            if state["tenant"] == os.getenv("WORKBENCH_VAULT_TENANT", "demo-team"):
+                index = core.build_index(stats, for_practice=True)
+                if index is None and stats.get("read_failed_count"):
+                    raise PracticeError(503, "PRACTICE_SOURCE_FAILED", "资料无法读取，请检查工作台的知识库目录。")
+                sources = core.search_excerpts(index, state["request"]["topic"], prefer_note_title=True) if index is not None else []
+            else:
+                from rag_v2 import get_store
+                sources = get_store().search(state["tenant"], state["request"]["topic"])
+            metric["source_ids"] = [s.get("source_id", "") for s in sources]
         excerpts = []
         for source in sources:
             title = source["title"]
@@ -241,7 +257,7 @@ def grade(core, store, turn, answer):
         next_prompt = "结合这条观察，你接下来会怎样处理？说说判断依据。"
         previous = {"answer": answer, "feedback": feedback, "next_prompt": next_prompt}
         return {"verdict": "continue", "feedback": feedback, "next_prompt": next_prompt,
-                "question_token": store.put(Turn(q, turn.source, previous)), "option_explanations": [], "correct_index": None}
+                "question_token": store.put(Turn(q, turn.source, previous, owner=turn.owner)), "option_explanations": [], "correct_index": None}
 
     raw = ask_json(core, GRADER, {"kind": q.kind, "prompt": q.prompt, "rubric": q.rubric,
                                  "source": turn.source, "previous_turn": turn.previous, "answer": answer})
@@ -260,10 +276,11 @@ def router_for(get_core):
     store = TurnStore()
 
     @router.post("/questions")
-    def question(request: QuestionRequest):
+    def question(request: QuestionRequest, http: Request):
+        user = principal(http)
         try:
             with tracing_context(enabled=False):
-                state = author.invoke({"request": request.model_dump()})
+                state = author.invoke({"request": request.model_dump(), "tenant": user.tenant})
         except PracticeError:
             raise
         except Exception as cause:
@@ -272,12 +289,13 @@ def router_for(get_core):
         material = state["sources"][draft.source - 1]
         source = {"title": material["title"], "excerpt": "\n".join(material["lines"]),
                   "quote": material["lines"][draft.line - 1]}
-        return {"question_token": store.put(Turn(draft, source)), "kind": draft.kind, "prompt": draft.prompt,
+        return {"question_token": store.put(Turn(draft, source, owner=(user.tenant, user.username))), "kind": draft.kind, "prompt": draft.prompt,
                 "options": draft.options, "source_title": source["title"]}
 
     @router.post("/answers")
-    def submit(request: AnswerRequest):
-        turn = store.get(request.question_token)
+    def submit(request: AnswerRequest, http: Request):
+        user = principal(http)
+        turn = store.get(request.question_token, (user.tenant, user.username))
         with turn.lock:
             if turn.result is not None:
                 if turn.answer != request.answer:

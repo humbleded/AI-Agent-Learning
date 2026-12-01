@@ -2,6 +2,8 @@
 import { computed, onMounted, ref } from "vue";
 import { ArrowRight, FileText, LibraryBig } from "@lucide/vue";
 import { getJson, type DocumentInfo } from "../lib/api";
+import { isGuest } from "../lib/auth";
+import ReadOnlyNotice from "../components/ReadOnlyNotice.vue";
 const sample = ref<{
   file_name: string;
   content: string;
@@ -9,6 +11,7 @@ const sample = ref<{
   fictional: boolean;
 } | null>(null);
 const docs = ref<DocumentInfo[]>([]);
+const fileErrors = ref<{file_name:string;message:string}[]>([]);
 const importState = ref<"idle" | "loading" | "success" | "failed">("idle");
 const busy = computed(() => importState.value === "loading");
 const importStatus = computed(() => ({
@@ -27,16 +30,15 @@ onMounted(async () => {
   }
 });
 async function importFile() {
-  if (busy.value) return;
+  if (busy.value || isGuest.value) return;
   importState.value = "loading";
   message.value = "";
   docs.value = [];
+  fileErrors.value = [];
   try {
-    docs.value = (
-      await getJson<{ documents: DocumentInfo[] }>("/api/rag/import", {
-        method: "POST",
-      })
-    ).documents;
+    const result = await getJson<{documents:DocumentInfo[];file_errors:{file_name:string;message:string}[]}>("/api/rag/import",{method:"POST"});
+    docs.value=result.documents;
+    fileErrors.value=result.file_errors;
     if (!docs.value.length) throw new Error("工作流没有返回资料，请检查导入结果后重试。");
     importState.value = "success";
   } catch (e) {
@@ -50,22 +52,23 @@ async function importFile() {
     <div>
       <span class="eyebrow">ENGINEERING DOCUMENTS</span>
       <h1>从文件，走向有依据的回答。</h1>
-      <p>当前目标：用 Docling 解析文件，再通过 LangGraph 返回资料卡片。</p>
+      <p>解析 Markdown、文本与 PDF，按当前租户保存目录卡、片段和向量。</p>
     </div>
-    <span class="subtle-pill" role="status">{{ importStatus }}</span>
+    <span class="subtle-pill" role="status">{{ isGuest ? '公开样本' : importStatus }}</span>
   </div>
   <div class="learning-callout">
     <LibraryBig :size="22" />
     <div>
       <strong>查看当前工作流实际读到了什么。</strong>
       <p>
-        点击导入后，页面会展示工作流实际返回的正文与来源。导入成功表示资料已被读取；是否进入检索，需要在后续建立索引后核验。
+        成功保存的片段会进入知识问答。解析失败的文件会单独列出，同批其他文件可以继续导入。
       </p>
     </div>
   </div>
+  <ReadOnlyNotice v-if="isGuest" detail="可以阅读内置工程文档。登录账号后可导入资料，并查看导入结果。" />
   <div class="document-flow">
-    <span>样本文件</span><ArrowRight :size="16" /><span>DoclingLoader</span
-    ><ArrowRight :size="16" /><span>LangGraph 状态</span
+    <span>样本文件</span><ArrowRight :size="16" /><span>提取原文</span
+    ><ArrowRight :size="16" /><span>切片与索引</span
     ><ArrowRight :size="16" /><span>资料卡片</span>
   </div>
   <div class="document-grid">
@@ -75,13 +78,13 @@ async function importFile() {
         <ElTag size="small" type="info">解析预览</ElTag>
       </div>
       <p class="field-help">
-        以下为 Docling 解析后的 Markdown，标题和空白可能重新排版；这份预览与下方工作流导入分别执行。
+        预览内置样本的 Markdown 原文。
       </p>
       <ElAlert v-if="sampleError" :title="sampleError" type="warning" :closable="false" show-icon />
       <pre class="document-source">{{
-        sample?.content ?? (sampleError ? "样本预览暂不可用。仍可尝试运行当前导入工作流。" : "正在解析样本…")
+        sample?.content ?? (sampleError ? "样本预览暂不可用。" : "正在解析样本…")
       }}</pre>
-      <ElButton
+      <ElButton v-if="!isGuest"
         type="primary"
         size="large"
         :loading="busy"
@@ -90,7 +93,7 @@ async function importFile() {
         >{{ busy ? "正在导入" : "通过工作流导入" }} <ArrowRight :size="16"
       /></ElButton>
     </section>
-    <section class="panel">
+    <section v-if="!isGuest" class="panel">
       <div class="panel-heading">
         <h2>工作流返回的资料</h2>
         <span class="counter">{{ importStatus }}</span>
@@ -102,6 +105,7 @@ async function importFile() {
         :closable="false"
         show-icon
       />
+      <p v-for="f in fileErrors" :key="f.file_name" role="alert">{{f.file_name}} · {{f.message}}</p>
       <div v-if="!docs.length" class="empty-state">
         <LibraryBig :size="38" />
         <h3>{{ importState === "loading" ? "工作流正在读取资料" : importState === "failed" ? "本次没有导入成功" : "等待真实导入结果" }}</h3>

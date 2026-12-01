@@ -184,3 +184,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 ```
+
+## cl100k_base
+
+离线回归使用 tiktoken 的公开 BPE 编码表，gzip 解压后的 SHA-256 为 `223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7`，与 tiktoken 0.12.0 公布的摘要相同。生产镜像排除这个测试夹具。[OpenAI 原始编码表](https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken) · [tiktoken 注册代码和项目许可证](https://github.com/openai/tiktoken/tree/0.12.0)
