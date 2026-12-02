@@ -195,16 +195,26 @@ def record(row):
     return {**{key: row[key] for key in keys}, "url": "/api/media/" + row["id"] + "/content"}
 
 
-def persist(user, name, content_type, data):
+def persist(user, name, content_type, data, *, required_provider=None):
     media_id = hashlib.sha256(name.encode()+b"\0"+data).hexdigest()[:32]
     mime, kind, metadata = inspect_media(name, content_type, data)
     provider = media_provider(kind)
+    if required_provider and provider.name != required_provider:
+        raise HTTPException(503, f"公开样本需要配置 {required_provider}。")
+    prefix = metadata + ("\n图像描述：" if kind == "image" else "\n音频转写：")
+
+    def usable(provider_name, description):
+        if not required_provider:
+            return True
+        return (provider_name == required_provider and description.startswith(prefix)
+                and bool(description[len(prefix):].strip()))
+
     now, lease = int(time.time()), uuid.uuid4().hex
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM media WHERE source_id IS NULL AND lease_until<? AND created_at<?",(now, now-86400))
         current = conn.execute("SELECT * FROM media WHERE tenant=? AND id=?", (user.tenant,media_id)).fetchone()
-        if current and current["source_id"]:
+        if current and current["source_id"] and not required_provider:
             return record(current)
         if current and current["lease_until"] > now:
             raise HTTPException(409, "同一个文件正在解析，请稍后刷新。")
@@ -218,10 +228,12 @@ def persist(user, name, content_type, data):
                      "lease=excluded.lease,lease_until=excluded.lease_until",
                      (media_id,user.tenant,user.username,name,mime,kind,provider.name,metadata,data,now,lease,now+300))
     try:
-        if current and current["parsed"]:
+        if current and current["parsed"] and usable(current["provider"], current["description"]):
             description = current["description"]
         else:
             description = provider.describe(data, name, mime, metadata)
+            if not usable(provider.name, description):
+                raise HTTPException(502, f"{provider.name} 未返回非空的公开样本解析正文。")
             with database() as conn:
                 conn.execute("UPDATE media SET provider=?,description=?,parsed=1 WHERE tenant=? AND id=? AND lease=?",
                              (provider.name,description,user.tenant,media_id,lease))

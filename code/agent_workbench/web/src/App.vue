@@ -28,7 +28,7 @@ const sections = [
   { path: "/incidents", title: "故障诊断", icon: Activity },
   { path: "/library", title: "资料与记忆", icon: LibraryBig },
   { path: "/observability", title: "评估与运行观测", icon: Activity },
-  { path: "/roadmap", title: "接下来的能力", icon: Route },
+  { path: "/roadmap", title: "能力清单", icon: Route },
   { path: "/gallery", title: "工作模式", icon: PanelsTopLeft },
   { path: "/themes", title: "配色设置", icon: Palette },
 ];
@@ -84,8 +84,8 @@ function retrySession() {
         ></RouterLink>
       </nav>
       <div class="sidebar-note">
-        <span class="eyebrow">一条持续生长的路线</span>
-        <p>学一个能力，<br />让它在这里运行。</p>
+        <span class="eyebrow">全链路 Agent 工程栈</span>
+        <p>RAG · 审批 · MCP · 观测<br />Vue 3 · FastAPI · PG · Redis</p>
         <span>LangChain + LangGraph</span>
       </div>
       <div class="profile">

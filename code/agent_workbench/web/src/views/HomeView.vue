@@ -96,7 +96,7 @@ onMounted(async () => {
       <h3>{{ isGuest ? '公开知识库' : '我的知识库' }}</h3>
       <p>查找相关资料，查看实际搜索词、答案和原文出处。</p>
       <div class="project-bottom">
-        <span>只读连接 · AI-Knowledge</span><ArrowRight :size="19" />
+        <span>{{ isGuest ? '公开只读 · PG + pgvector' : '只读连接 · AI-Knowledge' }}</span><ArrowRight :size="19" />
       </div>
     </RouterLink>
     <RouterLink to="/documents" class="project-card"
@@ -105,13 +105,13 @@ onMounted(async () => {
         ><ElTag type="warning" effect="plain">{{
           health?.modules.find((m) => m.id === "rag")?.status === "ready_to_run"
             ? "可以运行"
-            : "等待 G3 实现"
+            : "服务待连接"
         }}</ElTag>
       </div>
       <h3>工程文档助手</h3>
-      <p>读取资料、保留来源，逐步接入切分、检索和有依据的回答。</p>
+      <p>工程管线使用 Docling 增量解析 Markdown 与 PDF，单文件异常隔离并写入索引。云端导入使用轻量解析器。</p>
       <div class="project-bottom">
-        <span>当前：文档导入</span><ArrowRight :size="19" /></div></RouterLink
+        <span>Docling · 增量解析入库</span><ArrowRight :size="19" /></div></RouterLink
     ><RouterLink to="/incidents" class="project-card"
       ><div class="project-card-top">
         <span class="project-icon teal"><Activity :size="25" /></span
@@ -125,7 +125,7 @@ onMounted(async () => {
       <h3>故障诊断与变更评审</h3>
       <p>把告警与日志交给工作流，查看诊断步骤、停止原因和结论。</p>
       <div class="project-bottom">
-        <span>真实 LangGraph 工作流</span><ArrowRight :size="19" /></div
+        <span>LangGraph 持久化审批 · MCP</span><ArrowRight :size="19" /></div
     ></RouterLink>
     <RouterLink to="/gallery" class="project-card">
       <div class="project-card-top">
@@ -142,8 +142,8 @@ onMounted(async () => {
   <RouterLink to="/roadmap" class="next-strip"
     ><span class="next-dot"></span>
     <div>
-      <strong>每完成一段学习，就让工作台长出一个能力</strong>
-      <p>检索问答、四类记忆、图片与音频、工具接入，将沿同一套界面继续演进。</p>
+      <strong>查看完整能力清单与架构落地</strong>
+      <p>文档增量导入、混合检索、长期记忆与多模态、LangGraph 审批、MCP 与运行观测均已上线运行。</p>
     </div>
     <ChevronRight
   /></RouterLink>

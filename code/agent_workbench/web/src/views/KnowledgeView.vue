@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { apiFetch, isGuest, knowledgeInput } from '../lib/auth';
 import RetrievalOptions from '../components/RetrievalOptions.vue';
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import {
   Search,
   Sparkles,
@@ -48,6 +49,10 @@ type SourceDetail = {
 };
 const status = ref<KnowledgeStatus | null>(null);
 const question = ref("");
+const route = useRoute();
+watch(() => route.path === '/knowledge' ? route.query.q : undefined, (value) => {
+  if (typeof value === 'string' && value.trim()) question.value = value.trim().slice(0, 1000);
+}, { immediate: true });
 const busy = ref(false);
 const error = ref("");
 const result = ref<FinalResult | null>(null);
@@ -199,7 +204,7 @@ async function openSource(source: Source) {
         <p v-if="isGuest" class="field-help knowledge-disclosure">按关键词检索公开样本，回答摘自命中的原文。</p>
         <p v-else class="field-help knowledge-disclosure">
           点击后，问题与命中的少量笔记片段会发送给已配置的 DeepSeek
-          生成答案。检索在本机完成，原笔记只读。
+          生成答案。检索在服务端索引中完成，原笔记只读。
         </p>
         <div class="knowledge-submit">
           <span class="caption">{{ isGuest ? '仅查询公开资料' : '最多 2 次检索 · 每次最多 4 个片段' }}</span

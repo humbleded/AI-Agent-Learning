@@ -130,8 +130,11 @@ def _authorize(request, path):
     request.state.principal = request.state.user = user
     if user.role == "guest":
         reads = {"/api/auth/me", "/api/knowledge/status", "/api/rag/sample",
-                 "/api/incidents/presets", "/api/observability/public-summary"}
-        guest_read = request.method == "GET" and (path in reads or path.startswith("/api/knowledge/source/"))
+                 "/api/incidents/presets", "/api/observability/public-summary", "/api/media", "/api/memory"}
+        guest_read = request.method == "GET" and (
+            path in reads or path.startswith("/api/knowledge/source/")
+            or re.fullmatch(r"/api/media/[0-9a-f]{32}/content", path)
+        )
         guest_query = request.method == "POST" and path == "/api/knowledge/stream"
         if not (guest_read or guest_query):
             raise HTTPException(403)

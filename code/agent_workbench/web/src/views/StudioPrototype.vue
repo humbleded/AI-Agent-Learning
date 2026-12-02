@@ -220,7 +220,7 @@ const QueryComposer = defineComponent({
         ]),
         h('p', { class: 'studio-data-note' }, isGuest.value
           ? '按关键词检索公开样本并摘录原文。访客共享 24 小时问答额度。'
-          : '问题与命中的少量片段发送给已配置的模型，检索在本机完成。')
+          : '问题与命中的少量片段发送给已配置的模型，检索在服务端索引中完成。')
       ]
     )
 })

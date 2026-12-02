@@ -43,6 +43,27 @@ test('first visit opens one public session, including concurrent navigations', a
   assert.equal(issues, 1)
 })
 
+test('public library reads send the guest session for lists and binary previews', async t => {
+  const content = '/api/media/' + 'a'.repeat(32) + '/content'
+  const { auth } = await browser(t, (path, init) => {
+    if (path === '/api/auth/guest') return session('sample-library')
+    assert.equal(init.headers.get('Authorization'), 'Bearer sample-library')
+    assert.equal(init.method ?? 'GET', 'GET')
+    if (path === content) return new Response(Uint8Array.of(1, 2, 3))
+    if (path === '/api/media') return json({ items: [{ url: content }] })
+    assert.equal(path, '/api/memory')
+    return json({ items: [] })
+  })
+  await auth.ensureSession()
+  const [media, memory] = await Promise.all([
+    auth.apiFetch('/api/media').then(r => r.json()),
+    auth.apiFetch('/api/memory').then(r => r.json()),
+  ])
+  assert.deepEqual(memory.items, [])
+  const blob = await (await auth.apiFetch(media.items[0].url)).blob()
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), Uint8Array.of(1, 2, 3))
+})
+
 test('reload validates an existing member session and retains it', async t => {
   const { auth } = await browser(t, (path, init) => {
     assert.equal(path, '/api/auth/me')

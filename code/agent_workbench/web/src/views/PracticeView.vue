@@ -145,7 +145,7 @@ function optionStatus(turn: Turn, index: number) {
 <template>
   <div class="practice">
     <div class="page-intro">
-      <div><h1>知识练习</h1><p>输入刚学的主题，自己作答后逐题看解析。作答仅供本次自练，离开本页或刷新会清空。实作与课程验收请回到学习项目，在 Codex 中继续。</p></div>
+      <div><h1>知识练习</h1><p>输入想巩固的主题，自己作答后逐题看解析；作答仅保留在本次会话，离开或刷新后清空。</p></div>
     </div>
     <ReadOnlyNotice v-if="isGuest" detail="登录账号后可按主题生成点选题、简答题或场景题，并在作答后查看解析。" />
     <form v-else class="setup panel" @submit.prevent="generate()">

@@ -96,7 +96,7 @@ def test_public_workspace_session_and_source_isolation(setup):
     public_id = seed_interview()
     private_id = get_store(offline_only=True).put_text("red", "internal", "团队配置", "内部配置说明")
     reads = ("/api/knowledge/status", "/api/rag/sample", "/api/incidents/presets",
-             "/api/observability/public-summary")
+             "/api/observability/public-summary", "/api/media", "/api/memory")
     for path in reads:
         assert client.get(path).status_code == 401
     session = client.post("/api/auth/guest")
@@ -112,8 +112,40 @@ def test_public_workspace_session_and_source_isolation(setup):
     assert foreign.status_code == missing.status_code == 404 and foreign.json() == missing.json()
     for path in ("/api/rag/import", "/api/imports", "/api/incidents/stream", *reads):
         assert client.post(path).status_code == 403
-    for path in ("/api/observability/traces", "/api/observability/evaluation", "/api/memory"):
+    for path in ("/api/observability/traces", "/api/observability/evaluation"):
         assert client.get(path).status_code == 403
+
+
+def test_guest_library_only_reads_public_media_and_own_memories(setup):
+    client, _, _ = setup
+    guest = auth.PUBLIC_GUEST
+    data = real_bytes("PNG")
+    public = media.persist(guest, "public.png", "image/png", data)
+    private = media.persist(auth.Principal("ana", "red", "user"), "private.png", "image/png", data)
+    with database() as conn:
+        conn.executemany("INSERT INTO memory VALUES (?,?,?,'preference','sample','test',1,1,NULL)", [
+            ("public", guest.tenant, guest.username),
+            ("other-owner", guest.tenant, "someone-else"),
+            ("other-tenant", "red", guest.username),
+        ])
+
+    client.headers["Authorization"] = "Bearer " + client.post("/api/auth/guest").json()["access_token"]
+    listing = client.get("/api/media")
+    assert listing.status_code == 200 and listing.json()["items"] == [public]
+    preview = client.get(public["url"])
+    assert preview.status_code == 200 and preview.content == data
+    partial = client.get(public["url"], headers={"Range": "bytes=2-4"})
+    assert partial.status_code == 206 and partial.content == data[2:5]
+    assert partial.headers["Content-Range"] == f"bytes 2-4/{len(data)}"
+    foreign = client.get(private["url"])
+    missing = client.get("/api/media/" + "0" * 32 + "/content")
+    assert foreign.status_code == missing.status_code == 404 and foreign.json() == missing.json()
+    assert client.get("/api/media/invalid/content").status_code == 403
+
+    memories = client.get("/api/memory")
+    assert memories.status_code == 200 and [row["id"] for row in memories.json()["items"]] == ["public"]
+    assert client.put("/api/memory/public").status_code == 403
+    assert client.delete("/api/memory/public").status_code == 403
 
 
 def test_public_summary_excludes_private_requests_and_fixture_details(setup, tmp_path, monkeypatch):

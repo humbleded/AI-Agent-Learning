@@ -2,6 +2,10 @@
 !agent_workbench/
 !agent_workbench/api/
 !agent_workbench/api/*.py
+!agent_workbench/api/public_samples/
+!agent_workbench/api/public_samples/ops-gateway-topology.png
+!agent_workbench/api/public_samples/checkout-slo-card.jpg
+!agent_workbench/api/public_samples/maintenance-notice.wav
 !agent_workbench/api/requirements*.txt
 !agent_workbench/api/alembic.ini
 !agent_workbench/api/migrations/
