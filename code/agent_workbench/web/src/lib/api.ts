@@ -1,4 +1,4 @@
-import { apiFetch } from './auth';
+import { apiFetch } from './auth.ts';
 export interface ModuleInfo {
   id: string;
   title: string;

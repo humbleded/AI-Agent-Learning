@@ -4,6 +4,7 @@
   --wb-text: #263c3a;
   --wb-muted: #687e74;
   --wb-subtle: #73867c;
+  --wb-nav-heading: #acc5bb;
   --wb-accent: #167969;
   --wb-on-accent: #fff;
   --wb-surface: #fff;
@@ -31,6 +32,7 @@
     radial-gradient(ellipse at 30% 80%, #2239692b, transparent 55%), #10111f;
   --wb-sidebar: linear-gradient(160deg, #1f1b32f5, #131724fa);
   --wb-sidebar-text: #d5cfe7;
+  --wb-nav-heading: #b5accd;
   --wb-topbar: #161625db;
   --wb-nav-active: linear-gradient(100deg, #7452b842, #6954b422);
   --wb-hero: radial-gradient(ellipse at 88% 6%, #8050ae3b, transparent 56%),
@@ -58,6 +60,7 @@
     linear-gradient(90deg, #e1dba803 1px, transparent 1px), #181b18;
   --wb-sidebar: #1c1f1b;
   --wb-sidebar-text: #d3d3c6;
+  --wb-nav-heading: #b7b8ab;
   --wb-topbar: #1d201df0;
   --wb-nav-active: #edb96716;
   --wb-hero: linear-gradient(112deg, #292b24, #202620);
@@ -84,6 +87,7 @@
     radial-gradient(ellipse at 26% 81%, #ddf0ec80, transparent 60%), #eef4f8;
   --wb-sidebar: linear-gradient(155deg, #e1edf5f5, #eef5f8f0);
   --wb-sidebar-text: #365d73;
+  --wb-nav-heading: #496879;
   --wb-topbar: #f8fcffbc;
   --wb-nav-active: #ffffffc7;
   --wb-hero: radial-gradient(ellipse at 80% 2%, #ffffffa1, transparent 70%),
@@ -178,7 +182,7 @@ html[data-theme]:not([data-theme="original"]) .nav-link.active {
   background: var(--wb-nav-active); color: var(--wb-accent);
   border-color: color-mix(in srgb, var(--wb-accent) 26%, transparent);
 }
-html[data-theme]:not([data-theme="original"]) :is(.nav-dot, .next-dot) { background: var(--wb-accent); }
+html[data-theme]:not([data-theme="original"]) .nav-dot { background: var(--wb-accent); }
 html[data-theme]:not([data-theme="original"]) .sidebar-note p { color: var(--wb-text); }
 html[data-theme]:not([data-theme="original"]) .profile { border-color: var(--wb-border); }
 html[data-theme]:not([data-theme="original"]) .avatar { background: var(--wb-accent); color: var(--wb-on-accent); }
@@ -189,10 +193,10 @@ html[data-theme]:not([data-theme="original"]) :is(.breadcrumb, .breadcrumb span,
 html[data-theme]:not([data-theme="original"]) .breadcrumb strong { color: var(--wb-text); }
 html[data-theme]:not([data-theme="original"]) .connection { color: var(--wb-warning); }
 html[data-theme]:not([data-theme="original"]) .connection.online { color: var(--wb-good); }
-html[data-theme]:not([data-theme="original"]) :is(.page-intro h1, .hero-copy h2, .flow-tile strong, .next-strip strong, .timeline-title strong, .result-card h3, .learning-callout strong, .empty-state h3) { color: var(--wb-text); }
-html[data-theme]:not([data-theme="original"]) :is(.page-intro p, .hero-copy p, .project-card p, .flow-tile small, .field-help, .field-label, .field, .input-details summary, details summary, .conclusion, .evidence, .learning-callout p, .roadmap-item p, .next-strip p, .empty-state p, .quiet-note, .caption, footer) { color: var(--wb-muted); }
+html[data-theme]:not([data-theme="original"]) :is(.page-intro h1, .hero-copy h2, .flow-tile strong, .timeline-title strong, .result-card h3, .learning-callout strong, .empty-state h3) { color: var(--wb-text); }
+html[data-theme]:not([data-theme="original"]) :is(.page-intro p, .hero-copy p, .project-card p, .flow-tile small, .field-help, .field-label, .field, .input-details summary, details summary, .conclusion, .evidence, .learning-callout p, .roadmap-item p, .empty-state p, .quiet-note, .caption, footer) { color: var(--wb-muted); }
 html[data-theme]:not([data-theme="original"]) :is(.eyebrow, .flow-label, .project-bottom, .panel-heading h2 svg, .document-flow, .document-card pre, .metadata strong, .document-source, .roadmap-item > svg) { color: var(--wb-accent); }
-html[data-theme]:not([data-theme="original"]) :is(.section-heading > span, .counter, .timeline-title time, .timeline details summary, .roadmap-task, .flow-index, .roadmap-number, .empty-state, .empty-state > svg, .next-strip > svg, .document-flow svg) { color: var(--wb-subtle); }
+html[data-theme]:not([data-theme="original"]) :is(.section-heading > span, .counter, .timeline-title time, .timeline details summary, .roadmap-task, .flow-index, .roadmap-number, .empty-state, .empty-state > svg, .document-flow svg) { color: var(--wb-subtle); }
 html[data-theme]:not([data-theme="original"]) .hero-panel {
   background: var(--wb-hero); border-color: var(--wb-border);
   border-radius: calc(var(--wb-radius) + 3px); box-shadow: var(--wb-shadow);
@@ -222,7 +226,7 @@ html[data-theme]:not([data-theme="original"]) .project-card:hover {
 html[data-theme]:not([data-theme="original"]) .amber { background: color-mix(in srgb, var(--wb-warning) 13%, transparent); color: var(--wb-warning); }
 html[data-theme]:not([data-theme="original"]) .teal { background: color-mix(in srgb, var(--wb-good) 13%, transparent); color: var(--wb-good); }
 html[data-theme]:not([data-theme="original"]) :is(.project-bottom, .evidence) { border-color: var(--wb-border); }
-html[data-theme]:not([data-theme="original"]) :is(.next-strip, .result-card, .learning-callout, .model-hint, .waiting-message, .subtle-pill) {
+html[data-theme]:not([data-theme="original"]) :is(.result-card, .learning-callout, .model-hint, .waiting-message, .subtle-pill) {
   background: var(--wb-surface-soft); border-color: var(--wb-border); color: var(--wb-muted);
 }
 html[data-theme]:not([data-theme="original"]) :is(.input-details pre, .timeline pre, .document-source, .metadata) {
@@ -250,7 +254,7 @@ html[data-theme="aurora"] .hero-flow { transform: rotate(-2deg); }
 html[data-theme="aurora"] .flow-tile { border-radius: 13px; }
 html[data-theme="aurora"] .project-icon { border: 1px solid #b3a0ed26; border-radius: 14px; }
 html[data-theme="graphite"] { background-size: 28px 28px; --el-border-radius-base: 4px; }
-html[data-theme="graphite"] :is(.brand-icon, .nav-link, .flow-tile, .project-icon, .primary-link, .result-card, .learning-callout, .next-strip) { border-radius: 4px; }
+html[data-theme="graphite"] :is(.brand-icon, .nav-link, .flow-tile, .project-icon, .primary-link, .result-card, .learning-callout) { border-radius: 4px; }
 html[data-theme="graphite"] .nav-link.active { box-shadow: inset 2px 0 var(--wb-accent); }
 html[data-theme="graphite"] :is(.eyebrow, .brand-sub, .workspace-label, .counter, .flow-label, .flow-index, .roadmap-number, .roadmap-task) { font-family: "Cascadia Code", Consolas, "Microsoft YaHei", monospace; font-style: normal; }
 html[data-theme="graphite"] .hero-panel { border-left: 3px solid var(--wb-accent); }

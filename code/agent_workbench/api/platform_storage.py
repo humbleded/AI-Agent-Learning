@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS imports(
  title TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL,
  source_id TEXT, updated_at INTEGER NOT NULL, lease TEXT);
 CREATE INDEX IF NOT EXISTS imports_pending ON imports(status,updated_at);
+CREATE TABLE IF NOT EXISTS studio_tasks(
+ id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL,
+ title TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT,
+ sources_json TEXT NOT NULL, steps_json TEXT NOT NULL, index_stats_json TEXT,
+ error TEXT, error_next_step TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS studio_tasks_owner ON studio_tasks(tenant,owner,updated_at DESC);
 """
 
 

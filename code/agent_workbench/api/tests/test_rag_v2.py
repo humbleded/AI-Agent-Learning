@@ -41,6 +41,19 @@ def test_persistent_tenant_versions_and_cached_results(store):
     assert store.counts("blue") == (1, 1)
 
 
+@pytest.mark.parametrize("query", ["Serialization", "Serialization是什么？", "什么是序列化", "序列化 的定义"])
+def test_exact_topic_returns_first_substantive_chunk_instead_of_index(store, query):
+    store.put_text("t", "course", "课程索引", "Serialization是什么？序列化的定义。课程目录。")
+    parts = ["---\ntopic: Serialization\n---\n# 目录\n- [[序列化]]",
+             "序列化把数据转换成可存储或传输的表示。", "这里说明序列化格式的版本兼容性。"]
+    source = store.put_parts("t", "concept", "序列化(Serialization)", "\n\n".join(parts), parts)
+    for mode in ("bm25", "hybrid"):
+        first = store.search("t", query, mode)[0]
+        assert (first["source_id"], first["excerpt"]) == (source, parts[1])
+        assert store.search("other", query, mode) == []
+        assert store.search("t", "版本兼容性", mode)[0]["excerpt"] == parts[2]
+
+
 def test_embedding_failure_never_partially_replaces_source(store, monkeypatch):
     key = store.put_text("t", "doc", "title", "version1")
     monkeypatch.setattr(store.embedding, "embed", Mock(side_effect=RuntimeError("offline")))
@@ -70,6 +83,25 @@ def test_online_response_validation_and_offline_forcing(monkeypatch):
     with pytest.raises(ValueError, match="reranker_index_invalid"):
         r.rank("q", ["fixture"])
     assert isinstance(rag_providers.providers(True)[0], rag_providers.FeatureHash)
+
+
+@pytest.mark.parametrize(("indices", "expected"), [
+    ([2, 1, 0], [2, 1, 0]), ([2, 0], [2, 0, 1]), ([1], [1, 0, 2]),
+    ([], None), ([0, 0], None), ([3], None), ([-1], None), (["1"], None),
+    ([True], None), ([1.0], None), ({"0": 1}, None),
+])
+def test_chat_rerank_preserves_ranked_prefix_and_rejects_invalid_indices(monkeypatch, indices, expected):
+    import json
+
+    monkeypatch.setenv("WORKBENCH_RERANK_PROTOCOL", "chat")
+    reranker = rag_providers.OnlineRerank("RERANK", "test", key="fixture")
+    reply = {"choices": [{"message": {"content": json.dumps({"indices": indices})}}]}
+    monkeypatch.setattr(reranker, "post", lambda *args: reply)
+    if expected is None:
+        with pytest.raises(ValueError, match="reranker_index_invalid"):
+            reranker.rank("query", ["a", "b", "c"])
+    else:
+        assert reranker.rank("query", ["a", "b", "c"]) == expected
 
 
 def test_migration_round_trip(monkeypatch, tmp_path):
@@ -168,3 +200,45 @@ def test_deepseek_single_key_preset_configures_rerank_and_disables_thinking(monk
     assert r.rank("端口", ["无关", "端口 8000"]) == [1, 0]
     assert captured[0][0] == "/chat/completions" and captured[0][1]["thinking"] == {"type": "disabled"}
     assert isinstance(rag_providers.providers(offline_only=True)[1], rag_providers.LocalRerank)
+
+
+@pytest.mark.parametrize(("body", "reason"), [
+    ('{"choices":[{"message":{"content":"{\\"indices\\":[0, 1, 2]}"}}]}', "reranker_index_invalid"),
+    ('{"choices":[{"message":{"content":"not JSON"}}]}', "reranker_response_invalid"),
+    ('{"choices":[]}', "reranker_response_invalid"),
+    ('not JSON', "provider_json_invalid"),
+])
+def test_invalid_online_rerank_keeps_tenant_fusion_order_and_trace(store, monkeypatch, body, reason):
+    import json
+    import httpx
+    import telemetry
+
+    red = [store.put_text("red", str(i), "配置", f"工单服务默认端口 {port}") for i, port in enumerate([8000, 8001])]
+    store.put_text("blue", "0", "配置", "工单服务默认端口 9999")
+    monkeypatch.setenv("WORKBENCH_RERANK_PROTOCOL", "chat")
+    store.reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture")
+    raw_response = httpx.Response(200, text=body, request=httpx.Request("POST", "https://fixture.invalid"))
+    post = Mock(return_value=raw_response)
+    monkeypatch.setattr(rag_providers.httpx, "post", post)
+    trace = {"spans": []}
+    token = telemetry._active.set(trace)
+    try:
+        found = store.search("red", "工单服务默认端口", "hybrid")
+    finally:
+        telemetry._active.reset(token)
+    sent = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])["passages"]
+    assert [row["excerpt"] for row in found] == sent
+    assert {row["source_id"] for row in found} == set(red)
+    fallback = next(s for s in trace["spans"] if s["name"] == "rag.rerank_fallback")
+    assert fallback["code"] == reason
+    assert fallback["source_ids"] == [row["source_id"] for row in found]
+
+
+def test_rerank_timeout_propagates_from_hybrid_search(store, monkeypatch):
+    import httpx
+
+    store.put_text("red", "manual", "工单", "工单服务默认端口 8000")
+    store.reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture")
+    monkeypatch.setattr(rag_providers.httpx, "post", Mock(side_effect=httpx.ReadTimeout("timeout")))
+    with pytest.raises(httpx.ReadTimeout):
+        store.search("red", "工单服务", "hybrid")

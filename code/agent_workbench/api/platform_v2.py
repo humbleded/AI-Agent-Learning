@@ -10,6 +10,7 @@ from platform_cache import BackendUnavailable, backend
 import platform_jobs
 import platform_media
 import platform_storage
+import studio_tasks
 from platform_storage import memory_terms
 
 
@@ -22,7 +23,8 @@ def seed_interview():
 
 def install_platform(app):
     app.middleware("http")(authenticate)
-    for router in (platform_auth.router, platform_storage.router, platform_media.router, platform_jobs.router):
+    for router in (platform_auth.router, platform_storage.router, platform_media.router, platform_jobs.router,
+                   studio_tasks.router):
         app.include_router(router)
 
     previous = app.router.lifespan_context

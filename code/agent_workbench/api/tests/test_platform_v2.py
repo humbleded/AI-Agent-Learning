@@ -218,6 +218,102 @@ def test_import_end_to_end_retry_after_lease_and_real_retrieval(setup):
     assert store.counts("red")[0] == 2
 
 
+def test_studio_crud_restores_real_result_and_original_with_account_isolation(setup, monkeypatch):
+    from main import app
+
+    client = TestClient(app)
+    _, login, _ = setup
+    owner, same_tenant, other_tenant = login("ana"), login("ops"), login("lee")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    source_id = get_store().put_text("red", "studio-guide", "蓝鲸手册", "蓝鲸服务使用 8456 端口。")
+    url = "/api/studio/tasks"
+    pending = {"title": "蓝鲸端口", "question": "蓝鲸服务的端口是什么？", "status": "running"}
+    response = client.post(url, headers=owner, json=pending)
+    assert response.status_code == 201
+    created = response.json()
+    task_url = f"{url}/{created['id']}"
+    assert created["result"] is None and created["steps"] == created["sources"] == []
+
+    streamed = client.post("/api/knowledge/stream", headers=owner, json={"question": pending["question"]})
+    assert streamed.status_code == 200
+    events = {entry.splitlines()[0][7:]: json.loads(entry.splitlines()[1][6:])
+              for entry in streamed.text.strip().split("\n\n")}
+    final = events["final"]
+    assert final["sources"][0]["source_id"] == source_id and "[K1]" in final["answer"]
+    snapshot = {**pending, "status": "completed", "steps": [events["step"]],
+                "sources": final["sources"], "index_stats": events["index"], "result": final}
+    saved = client.put(task_url, headers=owner, json=snapshot)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["created_at"] == created["created_at"] < saved.json()["updated_at"]
+    restored = client.get(task_url, headers=owner).json()
+    assert all(restored[key] == value for key, value in snapshot.items())
+    citation = restored["result"]["sources"][0]
+    assert citation["citation_id"] == "K1"
+    assert "8456" in client.get("/api/knowledge/source/" + citation["source_id"], headers=owner).json()["content"]
+    assert client.get(url, headers=owner).json()["items"] == [
+        {key: restored[key] for key in ("id", "title", "status", "created_at", "updated_at")}]
+
+    for neighbor in (same_tenant, other_tenant):
+        assert client.get(url, headers=neighbor).json()["items"] == []
+        for verb, args in (("GET", {}), ("PUT", {"json": pending}), ("DELETE", {})):
+            denied = client.request(verb, task_url, headers=neighbor, **args)
+            missing = client.request(verb, url + "/missing", headers=neighbor, **args)
+            assert denied.status_code == missing.status_code == 404 and denied.json() == missing.json()
+    assert client.delete(task_url, headers=owner).status_code == 204
+    assert client.get(task_url, headers=owner).status_code == client.delete(task_url, headers=owner).status_code == 404
+
+
+def test_studio_forbids_anonymous_and_all_guest_access(setup):
+    client, login, _ = setup
+    owner = login("ana")
+    url = "/api/studio/tasks"
+    payload = {"title": "资料查询", "question": "查看运行手册", "status": "running"}
+    item = url + "/" + client.post(url, headers=owner, json=payload).json()["id"]
+    guest = {"Authorization": "Bearer " + client.post("/api/auth/guest").json()["access_token"]}
+    for verb, path, body in (("GET", url, {}), ("GET", item, {}), ("POST", url, {"json": payload}),
+                             ("PUT", item, {"json": payload}), ("DELETE", item, {})):
+        assert client.request(verb, path, **body).status_code == 401
+        assert client.request(verb, path, headers=guest, **body).status_code == 403
+    with database() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM studio_tasks").fetchone()[0] == 1
+
+
+def test_studio_rejects_invalid_or_oversized_snapshots(setup):
+    client, login, _ = setup
+    owner = login("ana")
+    url = "/api/studio/tasks"
+    payload = {"title": "错误任务", "question": "发生了什么？", "status": "error",
+               "error": "检索暂时无法连接。", "error_next_step": "稍后重试。"}
+    saved = client.post(url, headers=owner, json=payload).json()
+    item = url + "/" + saved["id"]
+    for extra in ({"owner": "ops"}, {"tenant": "blue"}, {"id": saved["id"]}, {"title": " "},
+                  {"question": "问" * 1001}, {"error": "x" * 2049}, {"status": "completed"},
+                  {"steps": [{"node": "index", "label": "ok", "extra": True}]}, {"steps": [None] * 33},
+                  {"sources": [{}]}, {"index_stats": {"candidate_count": -1}}):
+        assert client.post(url, headers=owner, json={**payload, **extra}).status_code == 422
+        assert client.put(item, headers=owner, json={**payload, **extra}).status_code == 422
+    assert client.get(item, headers=owner).json() == saved
+
+
+def test_studio_prunes_least_recently_updated_task_only_for_its_owner(setup):
+    client, login, _ = setup
+    owner, other = login("ana"), login("ops")
+    url = "/api/studio/tasks"
+    payload = {"title": "查询", "question": "端口？", "status": "running"}
+    other_item = client.post(url, headers=other, json=payload).json()["id"]
+    ids = []
+    for idx in range(100):
+        response = client.post(url, headers=owner, json={**payload, "title": f"查询 {idx}"})
+        assert response.status_code == 201
+        ids.append(response.json()["id"])
+    assert client.put(url + "/" + ids[0], headers=owner, json=payload).status_code == 200
+    newest = client.post(url, headers=owner, json=payload).json()["id"]
+    tasks = client.get(url, headers=owner).json()["items"]
+    assert [item["id"] for item in tasks] == [newest, ids[0], *reversed(ids[2:])]
+    assert client.get(url + "/" + ids[1], headers=owner).status_code == 404
+    assert client.get(url, headers=other).json()["items"][0]["id"] == other_item
+
+
 def test_cache_tenant_generation_and_atomic_quota(setup):
     calls = []
     def compute():

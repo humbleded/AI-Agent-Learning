@@ -236,7 +236,64 @@ def test_no_match_never_uses_model_ungrounded_answer(vault, monkeypatch):
     assert "凭常识" not in events[-1]["data"]["answer"]
 
 
-@pytest.mark.parametrize("answer", ["伪造依据[K999]", "无引用回答", "有真实又有伪造[K1][K2]", "错误格式来源[S1][K1]", "外部伪造链接[K1](https://example.com)"])
+def test_structured_answer_keeps_intro_and_summary(vault, monkeypatch):
+    for title in ("配置", "启动", "运维", "排查"):
+        note(vault, f"02-Concepts/{title}.md", f"# {title}\n工单服务默认监听 8080 端口。")
+    answer = (
+        "关于工单服务的默认端口，资料中的说明如下。\n\n"
+        "**默认值**\n工单服务默认监听 8080。[K1][K2]\n\n"
+        "**其他记录**\n另外两份记录也给出了相同的默认值。[K3][K4]\n\n"
+        "综上，默认端口为 8080。"
+    )
+    _, events = run(vault, monkeypatch, [search("工单服务"), AIMessage(content=answer)], "工单服务的默认端口是多少")
+    result = events[-1]["data"]
+    assert result["refused"] is False and result["reason_code"] is None
+    assert result["answer"] == answer
+    assert [source["citation_id"] for source in result["sources"]] == ["K1", "K2", "K3", "K4"]
+
+
+def test_combined_citations_refer_to_both_retrieved_sources(vault, monkeypatch):
+    note(vault)
+    note(vault, "03-Courses/检索.md", "检索增强生成会将检索到的资料放进上下文。")
+    answer = "检索增强生成会先检索资料，再放进上下文。[K1, K2]"
+    _, events = run(vault, monkeypatch, [search(), AIMessage(content=answer)])
+    result = events[-1]["data"]
+    assert result["refused"] is False and result["reason_code"] is None
+    assert result["answer"].startswith("检索增强生成会先检索资料，再放进上下文。")
+    assert [source["citation_id"] for source in result["sources"]] == ["K1", "K2"]
+    assert "K1" in result["answer"] and "K2" in result["answer"]
+
+
+def test_technical_brackets_and_fenced_code_preserve_cited_answer(vault, monkeypatch):
+    note(vault, text="# Agent\n工具参数写作 tools=[...]。示例中 [Thought] 表示思考步骤。")
+    answer = (
+        "示例用 [Thought] 标记思考步骤，工具列表的写法见下方。[K1]\n\n"
+        "```python\ntools=[...]\n```"
+    )
+    _, events = run(vault, monkeypatch, [search("Agent"), AIMessage(content=answer)], "Agent 工具列表怎么写？")
+    result = events[-1]["data"]
+    assert result["refused"] is False and result["reason_code"] is None
+    assert result["answer"] == answer
+
+
+def test_model_declines_irrelevant_retrieval_without_citations(vault, monkeypatch):
+    note(vault, text="# 工单服务\n工单服务采用轮班制度。")
+    _, events = run(vault, monkeypatch, [search("工单服务"), AIMessage(content="资料不足以回答。")],
+                    "工单服务的默认端口是多少")
+    result = events[-1]["data"]
+    assert result["sources"][0]["citation_id"] == "K1"
+    assert result["refused"] is True and result["reason_code"] == "INSUFFICIENT_EVIDENCE"
+    assert result["next_step"].strip()
+
+
+@pytest.mark.parametrize("answer", [
+    "伪造依据[K999]", "无引用回答", "有真实又有伪造[K1][K2]", "错误格式来源[S1][K1]",
+    "外部伪造链接[K1](https://example.com)", "合并了伪造的来源[K1, K999]", "混用标号[K1, S1]",
+    "变形括号【K1】，合法来源[K1]", "外部原文 HTTPS://example.com [K1]",
+    "说明见[原文](https://example.com)，参考[K1]", "只有 [Thought] 和 tools=[...]，默认端口是 9999。",
+    "资料不足以回答。[K999]", "工具示例。[K1]\n```python\ntools=[K999]\n```",
+    "只有双层方括号[[K1]]", "只有代码示例中的字面编号：\n```text\n[K1]\n```",
+])
 def test_invalid_citations_refuse(vault, monkeypatch, answer):
     note(vault)
     _, events = run(vault, monkeypatch, [search(), AIMessage(content=answer)])

@@ -63,7 +63,8 @@ def test_choice_reveals_all_feedback_only_after_valid_first_submission(provider,
     response = question("choice")
     assert response.status_code == 200, response.text
     item = response.json()
-    assert set(item) == {"kind", "question_token", "source_title", "prompt", "options"}
+    assert set(item) == {"kind", "question_token", "source_title", "topic", "prompt", "options"}
+    assert item["topic"] == "检索"
     assert item["options"] == CHOICE["options"] and item["source_title"] == "检索"
     assert QUOTE not in response.text
     token = item["question_token"]
@@ -99,6 +100,66 @@ def test_note_title_retrieves_material_for_practice_instead_of_backlinks(provide
     assert response.status_code == 200, response.text
     data = json.loads(provider.invoke.call_args.args[0][-1].content)
     assert data["sources"][0] == {"source": 1, "title": title, "lines": {"1": QUOTE}}
+
+
+@pytest.mark.parametrize("mode", ["auto", "short", "choice", "scenario"])
+def test_random_draw_uses_fresh_real_note_and_selected_kind(provider, mode):
+    folder = api.knowledge_core().VAULT_ROOT / "02-Concepts"
+    (folder / "新材料.md").write_text("# 新材料\n" + QUOTE, encoding="utf8")
+    (folder / "仅链接.md").write_text("# 相关\n- [[新材料]]\n---", encoding="utf8")
+    kind = "short" if mode == "auto" else mode
+    provider.invoke.return_value = reply({**(CHOICE if mode == "choice" else OPEN), "kind": kind, "line": 1})
+    body = {"random": True, "mode": mode, "previous_sources": ["检索"], "previous_prompts": ["已有的一道题"]}
+    response = client.post("/api/practice/questions", json=body)
+    assert response.status_code == 200, response.text
+    item = response.json()
+    assert item["topic"] == item["source_title"] == "新材料" and item["kind"] == kind
+    data = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert data["topic"] == item["topic"] and data["mode"] == mode and data["previous_prompts"] == body["previous_prompts"]
+    assert data["sources"] == [{"source": 1, "title": "新材料", "lines": {"1": QUOTE}}]
+
+
+def test_random_draw_falls_back_only_after_exhausting_fresh_documents(provider):
+    folder = api.knowledge_core().VAULT_ROOT / "02-Concepts"
+    (folder / "补充.md").write_text(QUOTE, encoding="utf8")
+    provider.invoke.return_value = reply({**OPEN, "kind": "short", "line": 1})
+    response = question("short", topic="", random=True, previous_sources=["补充", "检索"])
+    assert response.status_code == 200, response.text
+    data = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert {s["title"] for s in data["sources"]} == {"补充", "检索"}
+    assert response.json()["topic"] == data["sources"][0]["title"] == data["topic"]
+    assert_error(question("short", random=True, previous_prompts=[OPEN["prompt"]]), 503, "PRACTICE_MODEL_FAILED")
+    assert_error(question("scenario", random=True), 503, "PRACTICE_MODEL_FAILED")
+
+
+def test_random_uses_only_current_tenant_imports_with_body(provider, tmp_path, monkeypatch):
+    from rag_v2 import get_store
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "vault-team")
+    monkeypatch.delenv("WORKBENCH_DATABASE_URL", raising=False)
+    monkeypatch.setenv("WORKBENCH_DATA_DIR", str(tmp_path))
+    store = get_store(offline_only=True)
+    store.put_text("other-team", "shared-id", "另一团队的资料", "另一团队的私有正文")
+    store.put_text("demo-team", "empty", "目录", "# 仅标题\n---")
+    store.put_text("demo-team", "stale-vault", "已移走的资料库", QUOTE, origin="vault")
+    assert_error(question("short", random=True), 422, "PRACTICE_NO_EVIDENCE")
+    provider.invoke.assert_not_called()
+    store.put_parts("demo-team", "shared-id", "本租户导入记录", "# 标题\n" + QUOTE, ["# 标题", QUOTE])
+    provider.invoke.return_value = reply({**OPEN, "kind": "short", "line": 1})
+    response = question("short", random=True, topic="忽略手填主题")
+    assert response.status_code == 200, response.text
+    data = json.loads(provider.invoke.call_args.args[0][-1].content)
+    assert data["topic"] == response.json()["topic"] == "本租户导入记录"
+    assert data["sources"] == [{"source": 1, "title": data["topic"], "lines": {"1": QUOTE}}]
+
+
+def test_random_limits_and_guest_permissions(provider):
+    for body in ({}, {"topic": " "}, {"random": "true"}, {"random": True, "previous_sources": ["重复"] * 9}):
+        assert_error(client.post("/api/practice/questions", json=body), 422, "INVALID_INPUT")
+    token = client.post("/api/auth/guest").json()["access_token"]
+    headers = {"Authorization": "Bearer " + token}
+    for endpoint, body in (("questions", {"random": True}), ("answers", {"question_token": "x" * 32, "answer": "0"})):
+        assert_error(client.post("/api/practice/" + endpoint, json=body, headers=headers), 403, "FORBIDDEN")
+    provider.invoke.assert_not_called()
 
 
 def test_evidence_refusal_requested_mode_and_token_expiry(provider, monkeypatch):

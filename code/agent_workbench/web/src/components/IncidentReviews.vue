@@ -97,6 +97,7 @@ onMounted(() => {
   <div class="execution-grid">
     <section class="panel input-panel">
       <h2>启动变更评审</h2>
+      <p class="field-help">诊断生成变更建议后，会在人工审批前暂停并保存进度。刷新后可凭会话编号恢复，再选择通过、修改后通过或拒绝。</p>
       <label class="field-label" for="review-preset">诊断场景</label>
       <select id="review-preset" v-model="preset" :disabled="busy">
         <option value="normal">支付请求超时</option><option value="no_signals">无告警和日志</option><option value="step_limit">诊断步数为零</option>

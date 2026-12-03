@@ -16,7 +16,6 @@ import {
   Minus,
   PanelRightClose,
   PanelRightOpen,
-  Plus,
   RefreshCw,
   Search,
   Send,
@@ -25,8 +24,10 @@ import {
   ZoomIn
 } from '@lucide/vue'
 import RetrievalOptions from '../components/RetrievalOptions.vue'
+import StudioTaskList from '../components/StudioTaskList.vue'
 import { isGuest, signOut, user } from '../lib/auth'
-import { useKnowledgeSession, type Source } from '../lib/knowledgeSession'
+import { publicQuestions } from '../lib/publicQuestions'
+import { studioIdentity, useKnowledgeSession, type Source } from '../lib/knowledgeSession'
 import MarkdownText from '../components/MarkdownText.vue'
 import { parseWorkspaceMode, preferredMode } from '../lib/workspaceMode'
 import '../prototypes.css'
@@ -58,7 +59,13 @@ const {
   refreshStatus,
   ask,
   selectSource,
-  newSession
+  activeTask,
+  activeTaskId,
+  historyError,
+  historyLoading,
+  detailLoading,
+  loadTasks,
+  retrySave
 } = useKnowledgeSession()
 const candidateCount = computed(() => status.value?.candidate_count ?? status.value?.file_count ?? 0)
 const scopeLabels: Record<string, string> = { '02-Concepts': '概念笔记', '03-Courses': '课程资料', '05-Papers': '论文资料' }
@@ -80,11 +87,11 @@ const resultTitle = computed(() => {
   }
 })
 const exampleQuestions = computed(() => isGuest.value
-  ? [{ title: '工单服务的默认端口', question: '工单服务的默认端口是多少？' }]
+  ? publicQuestions
   : [
-  { title: '工具有结果，流程没继续', question: '工具已经返回了结果，Agent 为什么没有继续回答？我该检查工具结果怎样回填给模型？' },
-  { title: '工具失败，该重试还是停止', question: 'Agent 调用工具失败时，哪些情况适合重试，哪些情况应该停止？怎样避免一直重试？' },
-  { title: '进程重启，如何恢复任务', question: 'LangGraph 任务运行到一半进程重启了，怎样恢复之前的执行？需要保存什么？' }
+  { label: '工具有结果，流程没继续', question: '工具已经返回了结果，Agent 为什么没有继续回答？我该检查工具结果怎样回填给模型？' },
+  { label: '工具失败，该重试还是停止', question: 'Agent 调用工具失败时，哪些情况适合重试，哪些情况应该停止？怎样避免一直重试？' },
+  { label: '进程重启，如何恢复任务', question: 'LangGraph 任务运行到一半进程重启了，怎样恢复之前的执行？需要保存什么？' }
 ])
 const ExampleQuestions = defineComponent({
   name: 'StudioExampleQuestions',
@@ -103,7 +110,7 @@ const ExampleQuestions = defineComponent({
               question.value = example.question
             }
           },
-          [example.title, h(ArrowRight, { size: 12 })]
+          [example.label, h(ArrowRight, { size: 12 })]
         )
       )
     )
@@ -116,8 +123,12 @@ const filteredSources = computed(() => {
   const filter = sourceFilter.value.trim().toLocaleLowerCase()
   return sources.value.filter(item => `${item.title} ${item.relative_path} ${item.excerpt}`.toLocaleLowerCase().includes(filter))
 })
-onMounted(() => {
+watch(studioIdentity, () => {
+  if (!user.value) return
   refreshStatus()
+  loadTasks()
+}, { immediate: true })
+onMounted(() => {
   if (layout.value === 'canvas') nextTick(fitCanvas)
 })
 watch(layout, next => {
@@ -131,12 +142,10 @@ function openSource(source: Source) {
   readerTab.value = 'full'
   drawerOpen.value = true
 }
-function startFresh() {
-  if (running.value) return
-  newSession()
+watch(activeTaskId, () => {
   sourceFilter.value = ''
   drawerTab.value = 'sources'
-}
+})
 function submitQuestion() {
   if (status.value?.available && !running.value) ask()
 }
@@ -193,7 +202,7 @@ const QueryComposer = defineComponent({
         h('textarea', {
           id: 'studio-question',
           value: question.value,
-          disabled: running.value,
+          disabled: running.value || detailLoading.value,
           maxlength: status.value?.limits?.max_question_chars ?? 1000,
           rows: layout.value === 'canvas' ? 6 : 3,
           placeholder: isGuest.value ? '例如：工单服务的默认端口是多少？' : '例如：Tool Calling 与多步 Agent 有什么区别？',
@@ -211,7 +220,7 @@ const QueryComposer = defineComponent({
           h('span', 'Ctrl / ⌘ + Enter'),
           h(
             'button',
-            { class: 'studio-run', type: 'submit', disabled: running.value || !question.value.trim() || !status.value?.available },
+            { class: 'studio-run', type: 'submit', disabled: running.value || historyLoading.value || detailLoading.value || !question.value.trim() || !status.value?.available },
             [
               h(running.value ? LoaderCircle : Send, { size: 15, class: running.value ? 'studio-spin' : '' }),
               running.value ? '正在查询' : '检索并回答'
@@ -407,6 +416,14 @@ function resetCanvas() {
       <span>同一次查询 · 切换模式保留结果</span>
     </div>
     <p v-if="statusError" class="studio-status-error" role="alert">{{ statusError }}</p>
+    <p v-if="historyError" class="studio-status-error" role="alert">{{ historyError }}
+      <button @click="loadTasks">刷新任务列表</button>
+    </p>
+    <p v-if="activeTask?.saveError" class="studio-status-error" role="alert">{{ activeTask.saveError }}
+      <button :disabled="running" @click="retrySave">重新保存</button>
+    </p>
+    <p v-if="detailLoading" class="studio-scope-note" role="status">正在读取任务详情…</p>
+    <p v-else-if="activeTask?.data && activeTask.status === 'running' && !running" class="studio-scope-note">这条任务尚无已保存的结果。可以重新提交问题。</p>
     <div class="studio-scope-note">
       <span :title="status?.scopes?.join('、')">只读范围：{{ scopeDescription }}</span
       ><span v-if="isGuest">公开只读模式</span>
@@ -428,21 +445,11 @@ function resetCanvas() {
 
     <div class="studio-layout" :class="{ 'drawer-closed': layout === 'cockpit' && !drawerOpen }">
       <aside v-if="layout === 'cockpit'" class="studio-task-rail">
-        <div class="studio-rail-label">工作空间 <span>01</span></div>
-        <button class="studio-new" :disabled="running" @click="startFresh"><Plus :size="17" />新建任务</button>
-        <div class="studio-task-section">本次任务</div>
-        <button v-if="submittedQuestion" class="studio-current-task">
-          <MessageSquare :size="15" /><span>{{ submittedQuestion }}</span
-          ><i :class="{ running }"></i>
-        </button>
-        <div v-else class="studio-task-empty">还没有任务。<br />从右侧提出第一个问题。</div>
-        <div class="studio-rail-bottom">
-          <BookOpen :size="20" /><strong>用已有知识，解决眼前的问题。</strong>
-          <p>当前任务在三种模式间共享，刷新页面后清空。</p>
-        </div>
+        <StudioTaskList />
       </aside>
 
       <aside v-if="layout === 'research'" class="studio-research-sources">
+        <StudioTaskList />
         <div class="studio-pane-title">
           <h2><Search :size="16" />检索资料</h2>
           <span>{{ sources.length }}</span>
@@ -454,13 +461,12 @@ function resetCanvas() {
       </aside>
 
       <aside v-if="layout === 'canvas'" class="studio-canvas-query">
+        <StudioTaskList />
         <div class="studio-pane-title">
           <h2><MessageSquare :size="16" />流程输入</h2>
         </div>
         <p class="studio-canvas-intro">一个问题，<br /><strong>看见背后的每一步。</strong></p>
-        <QueryComposer /><ExampleQuestions /><button class="studio-new canvas-new" :disabled="running" @click="startFresh">
-          <Plus :size="14" />清空并开始新查询
-        </button>
+        <QueryComposer /><ExampleQuestions />
         <div class="studio-canvas-key">
           <span><i></i>等待事件</span><span><i class="has-evidence"></i>已收到真实结果</span>
         </div>
@@ -475,9 +481,7 @@ function resetCanvas() {
             }}
           </h2>
           <div>
-            <button v-if="layout === 'research'" class="studio-text-button" :disabled="running" @click="startFresh">
-              <Plus :size="13" />新查询</button
-            ><button
+            <button
               v-if="layout === 'cockpit'"
               class="studio-icon-button"
               @click="drawerOpen = !drawerOpen"
@@ -682,7 +686,7 @@ function resetCanvas() {
       </aside>
     </div>
     <div class="studio-bottom-bar">
-      <span>{{ layoutTitle }} · 本地工作台</span><span>原笔记只读 · 当前查询保留在本页会话，刷新后清空</span>
+      <span>{{ layoutTitle }}</span><span>{{ isGuest ? '登录账号后历史任务将按账号云端保存' : '历史任务按当前账号保存' }}</span>
     </div>
   </div>
 </template>

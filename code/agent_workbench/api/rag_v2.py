@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from threading import RLock
 
 import sqlalchemy as sa
@@ -15,7 +16,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import StaticPool
 
 import platform_cache
-from rag_providers import DIM, FeatureHash, providers, terms
+from rag_providers import DIM, FeatureHash, InvalidProviderResponse, providers, terms
 _ANY_VERSION = object()
 
 metadata = sa.MetaData()
@@ -108,6 +109,17 @@ class RagStore:
             return list(conn.scalars(sa.select(chunks.c.body).where(
                 chunks.c.tenant == tenant, chunks.c.document_id == document_id).order_by(chunks.c.ordinal)))
 
+    def practice_chunks(self, tenant):
+        # Non-vault tenants draw from their own imported documents, in the same 12,000-chunk budget as search.
+        stmt = (sa.select(cards.c.title, cards.c.source_id, chunks.c.body.label("excerpt"))
+                .select_from(chunks.join(cards)).where(chunks.c.tenant == tenant, cards.c.origin != "vault")
+                .order_by(chunks.c.document_id, chunks.c.ordinal).limit(12001).execution_options(yield_per=100))
+        with self.engine.connect() as conn:
+            for n, row in enumerate(conn.execute(stmt).mappings()):
+                if n == 12000:
+                    raise ValueError("knowledge_index_limit")
+                yield row
+
     def counts(self, tenant):
         with self.engine.connect() as conn:
             return tuple(conn.scalar(sa.select(sa.func.count()).select_from(table).where(table.c.tenant == tenant))
@@ -182,7 +194,7 @@ class RagStore:
         with self.engine.connect() as conn:
             revisions = list(conn.scalars(sa.select(cards.c.fingerprint).where(
                 cards.c.tenant == tenant).order_by(cards.c.document_id)))
-        key = digest(self.cache_identity, revisions, mode, limit, query, self.embedding.name, self.reranker.name)
+        key = digest("title-lookup-v1", self.cache_identity, revisions, mode, limit, query, self.embedding.name, self.reranker.name)
         return platform_cache.cached_search(tenant, key, lambda: self._search(tenant, query, mode, limit))
 
     def _search(self, tenant, query, mode, limit):
@@ -231,9 +243,40 @@ class RagStore:
                         fused[key] += 1 / (60 + rank)
                 ranking = sorted(fused, key=lambda key: (-fused[key], key))[:pool]
         if mode == "hybrid" and ranking:
-            indices = self.reranker.rank(query, [docs[key]["excerpt"] for key in ranking])
-            ranking = [ranking[i] for i in indices]
+            try:
+                indices = self.reranker.rank(query, [docs[key]["excerpt"] for key in ranking])
+            except InvalidProviderResponse as cause:
+                # Only discard the unusable reranking. The fused candidates already belong to this tenant.
+                from telemetry import span
+                with span("retrieval", "rag.rerank_fallback") as trace:
+                    trace["code"] = str(cause)
+                    trace["source_ids"] = [docs[key]["source_id"] for key in ranking[:limit]]
+            else:
+                ranking = [ranking[i] for i in indices]
+        # A course index can repeat the topic far more often than its definition.
+        # For exact title/alias lookups, include the primary note before related material.
+        ranking = list(dict.fromkeys(title_leads(query, docs) + ranking))
         return [{field: value for field, value in docs[k].items() if field != "provider"} for k in ranking[:limit]]
+
+
+def title_leads(query, docs):
+    query = query.strip().rstrip("？?。").strip().casefold()
+    topic = re.sub(r"^(?:什么是\s*|what is\s+)|(?:\s*(?:是什么|是什么意思|的?定义|的?概念))+$", "", query).strip()
+    if not topic:
+        return []
+    leads = {}
+    # SQL orders chunks from each document by ordinal. Skip metadata / link-only chunks.
+    for key, doc in docs.items():
+        if doc["source_id"] in leads:
+            continue
+        title = doc["title"].casefold()
+        aliases = [part.strip() for part in re.split(r"[()（）]", title) if part.strip()]
+        if topic not in (title, *aliases, " ".join(aliases), " ".join(reversed(aliases))):
+            continue
+        body = re.sub(r"^---[^\S\n]*\n.*?\n---(?:\n|$)", "", doc["excerpt"], count=1, flags=re.S)
+        if any(line.strip() and not line.lstrip().startswith(("#", "- [[", "* [[")) for line in body.splitlines()):
+            leads[doc["source_id"]] = key
+    return list(leads.values())
 
 
 def bm25(query_terms, docs):

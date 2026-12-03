@@ -7,6 +7,7 @@ import MarkdownText from "../components/MarkdownText.vue";
 type Kind = "choice" | "short" | "scenario";
 type Mode = "auto" | Kind;
 interface Question {
+  topic: string;
   question_token: string;
   kind: Kind;
   prompt: string;
@@ -94,15 +95,18 @@ function showQuestion(index: number) {
   position.value = index;
   error.value = "";
 }
-async function generate(input = topic.value, selectedMode = mode.value) {
+async function generate(input = topic.value, selectedMode = mode.value, random = false) {
   const subject = input.trim();
-  if (pending.value || !subject) return;
+  if (isGuest.value || pending.value || (!random && !subject)) return;
   pending.value = "question";
   error.value = "";
   try {
-    const previous = exercises.value.filter(e => e.topic === subject).slice(-3).map(e => e.question.prompt.slice(0, 1200));
-    const q = await post<Question>("questions", { topic: subject, mode: selectedMode, previous_prompts: previous });
-    exercises.value.push({ topic: subject, mode: selectedMode, question: q, turns: [{ prompt: q.prompt, token: q.question_token, answer: "" }] });
+    const history = random ? exercises.value : exercises.value.filter(e => e.topic === subject);
+    const previous_prompts = history.slice(-3).map(e => e.question.prompt);
+    const recentTitles = new Set(exercises.value.map(e => e.question.source_title).reverse());
+    const input = random ? { random: true, previous_sources: [...recentTitles].slice(0, 8) } : { topic: subject.slice(0, 160) };
+    const q = await post<Question>("questions", { ...input, mode: selectedMode, previous_prompts });
+    exercises.value.push({ topic: q.topic, mode: selectedMode, question: q, turns: [{ prompt: q.prompt, token: q.question_token, answer: "" }] });
     showQuestion(exercises.value.length - 1);
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -145,7 +149,7 @@ function optionStatus(turn: Turn, index: number) {
 <template>
   <div class="practice">
     <div class="page-intro">
-      <div><h1>知识练习</h1><p>输入想巩固的主题，自己作答后逐题看解析；作答仅保留在本次会话，离开或刷新后清空。</p></div>
+      <div><h1>知识练习</h1><p>输入想巩固的主题，或从资料中随机出一题。作答后可看解析，离开或刷新后清空练习记录。</p></div>
     </div>
     <ReadOnlyNotice v-if="isGuest" detail="登录账号后可按主题生成点选题、简答题或场景题，并在作答后查看解析。" />
     <form v-else class="setup panel" @submit.prevent="generate()">
@@ -158,10 +162,11 @@ function optionStatus(turn: Turn, index: number) {
         </select>
       </label>
       <button class="action" type="submit" :disabled="!!pending || !topic.trim()">{{ pending === 'question' ? '正在出题…' : '出一题' }}</button>
+      <button type="button" :disabled="!!pending" @click="generate('', mode, true)">随机出一题</button>
     </form>
     <p v-if="error" class="error-note" role="alert">{{ error }}</p>
 
-    <section v-if="current" class="panel quiz" aria-label="当前练习">
+    <section v-if="!isGuest && current" class="panel quiz" aria-label="当前练习">
       <div class="session">
         <span>第 {{ position + 1 }} / {{ exercises.length }} 题</span>
         <span>已完成 {{ scores.completed }} 题 · 答对 {{ scores.correct }} 题<span v-if="scores.partial"> · 部分答对 {{ scores.partial }} 题</span><span v-if="scores.incorrect"> · 需订正 {{ scores.incorrect }} 题</span></span>
@@ -209,15 +214,16 @@ function optionStatus(turn: Turn, index: number) {
         </div>
       </article>
       <p v-if="pending === 'answer'" class="progress-note" role="status">已提交，正在等待反馈…</p>
-      <details v-if="finalGrade && current.question.source_title" class="source">
+      <details v-if="current.question.source_title" class="source">
         <summary>查看出题依据</summary>
         <p>{{ current.question.source_title }}</p>
-        <blockquote v-if="finalGrade.source_quote">{{ finalGrade.source_quote }}</blockquote>
+        <blockquote v-if="finalGrade?.source_quote">{{ finalGrade.source_quote }}</blockquote>
       </details>
       <nav class="pager" aria-label="本次练习翻题">
         <button type="button" :disabled="!!pending || position === 0" @click="showQuestion(position - 1)">上一题</button>
         <button v-if="position < exercises.length - 1" type="button" :disabled="!!pending" @click="showQuestion(position + 1)">下一题</button>
         <button v-else type="button" :disabled="!!pending || !current.turns.at(-1)?.grade" @click="generate(current.topic, current.mode)">再出一道同主题题</button>
+        <button type="button" :disabled="!!pending" @click="generate('', mode, true)">下一道随机题</button>
       </nav>
     </section>
   </div>

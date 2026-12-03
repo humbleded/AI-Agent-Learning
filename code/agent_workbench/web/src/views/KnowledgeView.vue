@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { apiFetch, isGuest, knowledgeInput } from '../lib/auth';
+import { publicQuestions } from '../lib/publicQuestions';
 import RetrievalOptions from '../components/RetrievalOptions.vue';
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
@@ -63,7 +64,7 @@ const sourceDialog = ref<HTMLDialogElement | null>(null);
 const sourceDetail = ref<SourceDetail | null>(null);
 const sourceError = ref("");
 const examples = computed(() => isGuest.value
-  ? [{ label: '工单服务的默认端口', question: '工单服务的默认端口是多少？' }]
+  ? publicQuestions
   : [
     { label: '工具调用与 Agent', question: '模型发出工具调用请求后，工具由谁真正执行？为什么只会 Tool Calling 还不算多步 Agent？' },
     { label: 'LangGraph 如何恢复状态', question: 'LangGraph 第二次调用会自动接着上次的状态吗？如果要求进程重启后继续，还需要什么？' },

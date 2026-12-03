@@ -41,6 +41,10 @@ class RerankProvider(Protocol):
     def rank(self, query: str, texts: list[str]) -> list[int]: ...
 
 
+class InvalidProviderResponse(ValueError):
+    """The request succeeded, but the response cannot be used for its intended operation."""
+
+
 class FeatureHash:
     """Signed feature hashing, sublinear term frequency, L2 normalization."""
     name = "local:feature-hash-384-v1"
@@ -84,9 +88,14 @@ class CompatibleAPI:
             response = httpx.post(self.url + path, headers={"Authorization": "Bearer " + self.key},
                                   json={"model": self.model, **payload}, timeout=25)
             response.raise_for_status()
-            result = response.json()
-            usage = result.get("usage") or {}
-            if isinstance(usage.get("total_tokens"), int):
+            try:
+                result = response.json()
+            except ValueError as cause:
+                raise InvalidProviderResponse("provider_json_invalid") from cause
+            if not isinstance(result, dict):
+                raise InvalidProviderResponse("provider_object_invalid")
+            usage = result.get("usage")
+            if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
                 trace["tokens"] = usage["total_tokens"]
             return result
 
@@ -131,17 +140,29 @@ class OnlineRerank(CompatibleAPI):
             if is_deepseek_url(self.url):
                 body["thinking"] = {"type": "disabled"}
             response = self.post("/chat/completions", body)
-            indices = json.loads(response["choices"][0]["message"]["content"])["indices"]
-            if not isinstance(indices, list) or any(type(i) is not int for i in indices) or sorted(indices) != list(range(len(texts))):
-                raise ValueError("reranker_index_invalid")
-            return indices
-        rows = self.post("/rerank", {"query": query, "documents": texts, "top_n": len(texts)})["results"]
-        if any(not isinstance(row.get("relevance_score"), (int, float))
-               or not math.isfinite(row["relevance_score"]) for row in rows):
-            raise ValueError("reranker_score_invalid")
+            try:
+                indices = json.loads(response["choices"][0]["message"]["content"])["indices"]
+            except (KeyError, IndexError, TypeError, ValueError) as cause:
+                raise InvalidProviderResponse("reranker_response_invalid") from cause
+            if (not isinstance(indices, list) or not indices
+                    or any(type(i) is not int or not 0 <= i < len(texts) for i in indices)):
+                raise InvalidProviderResponse("reranker_index_invalid")
+            ranked = set(indices)
+            if len(ranked) != len(indices):
+                raise InvalidProviderResponse("reranker_index_invalid")
+            # A chat model may omit candidates. Keep their original retrieval order at the end.
+            return indices + [i for i in range(len(texts)) if i not in ranked]
+        rows = self.post("/rerank", {"query": query, "documents": texts, "top_n": len(texts)}).get("results")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise InvalidProviderResponse("reranker_response_invalid")
+        if any(type(row.get("index")) is not int for row in rows):
+            raise InvalidProviderResponse("reranker_index_invalid")
+        if any(type(row.get("relevance_score")) not in (int, float)
+               or not -math.inf < row["relevance_score"] < math.inf for row in rows):
+            raise InvalidProviderResponse("reranker_score_invalid")
         indices = [row["index"] for row in sorted(rows, key=lambda r: r["relevance_score"], reverse=True)]
         if sorted(indices) != list(range(len(texts))):
-            raise ValueError("reranker_index_invalid")
+            raise InvalidProviderResponse("reranker_index_invalid")
         return indices
 
 

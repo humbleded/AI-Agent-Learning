@@ -7,12 +7,15 @@ import {
   Braces,
   Workflow,
   Monitor,
-  ChevronRight,
   Search,
   PanelsTopLeft,
+  Images,
+  ChartNoAxesCombined,
 } from "@lucide/vue";
 import { getJson, type Health } from "../lib/api";
 import { isGuest } from "../lib/auth";
+import { useQuickGuide } from "../lib/quickGuide";
+const { isOpen, openGuide } = useQuickGuide();
 const health = ref<Health | null>(null);
 const knowledge = ref<{ available: boolean; file_count: number; stored_document_count: number } | null>(null);
 onMounted(async () => {
@@ -51,9 +54,14 @@ onMounted(async () => {
       <p>
         {{ isGuest ? "从公开样本开始提问，查看检索过程，并回到原文核对依据。" : "从自己的笔记开始提问，观察 Agent 怎样查找资料、组织回答，并回到原文核对依据。" }}
       </p>
-      <RouterLink :to="isGuest ? '/knowledge' : '/studio'" class="primary-link"
-        >{{ isGuest ? "公开知识问答" : "问问我的知识库" }} <ArrowRight :size="17"
-      /></RouterLink>
+      <div class="hero-actions">
+        <RouterLink :to="isGuest ? '/knowledge' : '/studio'" class="primary-link">
+          {{ isGuest ? "公开知识问答" : "问问我的知识库" }} <ArrowRight :size="17" />
+        </RouterLink>
+        <button type="button" class="hero-guide" aria-haspopup="dialog" :aria-expanded="isOpen" @click="openGuide">
+          30 秒上手指南
+        </button>
+      </div>
     </div>
     <div class="hero-flow">
       <div class="flow-label">你能看见的完整链路</div>
@@ -138,13 +146,27 @@ onMounted(async () => {
         <span>全部已启用 · 共享当前查询</span><ArrowRight :size="19" />
       </div>
     </RouterLink>
+    <RouterLink to="/library" class="project-card">
+      <div class="project-card-top">
+        <span class="project-icon teal"><Images :size="25" /></span>
+        <ElTag effect="plain">{{ isGuest ? '公开样本' : '个人资料' }}</ElTag>
+      </div>
+      <h3>资料与记忆</h3>
+      <p>{{ isGuest ? '查看网关拓扑图、播放运维语音，对照原件核对解析结果。登录后可管理个人长期记忆。' : '上传图片或音频，核对解析结果，并管理问答时可以使用的个人长期记忆。' }}</p>
+      <div class="project-bottom">
+        <span>{{ isGuest ? '查看图片与音频样本' : '打开资料与长期记忆' }}</span><ArrowRight :size="19" />
+      </div>
+    </RouterLink>
+    <RouterLink to="/observability" class="project-card">
+      <div class="project-card-top">
+        <span class="project-icon amber"><ChartNoAxesCombined :size="25" /></span>
+        <ElTag type="info" effect="plain">固定题集</ElTag>
+      </div>
+      <h3>评估与运行观测</h3>
+      <p>{{ isGuest ? '查看固定题集的离线评测结果和公开请求的平均耗时。登录后可查看有权限的请求追踪明细。' : '查看固定题集的离线评测结果，展开单次请求，核对各步骤耗时、命中来源和错误。' }}</p>
+      <div class="project-bottom">
+        <span>{{ isGuest ? '查看公开请求统计' : '查看请求追踪明细' }}</span><ArrowRight :size="19" />
+      </div>
+    </RouterLink>
   </div>
-  <RouterLink to="/roadmap" class="next-strip"
-    ><span class="next-dot"></span>
-    <div>
-      <strong>查看完整能力清单与架构落地</strong>
-      <p>文档增量导入、混合检索、长期记忆与多模态、LangGraph 审批、MCP 与运行观测均已上线运行。</p>
-    </div>
-    <ChevronRight
-  /></RouterLink>
 </template>

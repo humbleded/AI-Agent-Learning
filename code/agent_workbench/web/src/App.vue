@@ -6,7 +6,6 @@ import {
   LayoutDashboard,
   LibraryBig,
   Activity,
-  Route,
   ArrowUpRight,
   Palette,
   Search,
@@ -15,23 +14,34 @@ import {
 } from "@lucide/vue";
 import { isGuest, sessionError, user, signOut } from './lib/auth';
 import { getJson, type Health } from "./lib/api";
+import { useQuickGuide } from "./lib/quickGuide";
+import QuickStartDrawer from "./components/QuickStartDrawer.vue";
 const route = useRoute();
+const { isOpen, openGuide, closeGuide } = useQuickGuide();
 const health = ref<Health | null>(null);
 const failure = ref("");
 const refreshing = ref(false);
-const sections = [
-  { path: "/", title: "工作台概览", icon: LayoutDashboard },
-  { path: "/knowledge", title: "知识库问答", icon: Search },
-  { path: "/studio", title: "三模式工作室", icon: PanelsTopLeft },
-  { path: "/practice", title: "知识练习", icon: ListChecks },
-  { path: "/documents", title: "工程文档", icon: LibraryBig },
-  { path: "/incidents", title: "故障诊断", icon: Activity },
-  { path: "/library", title: "资料与记忆", icon: LibraryBig },
-  { path: "/observability", title: "评估与运行观测", icon: Activity },
-  { path: "/roadmap", title: "能力清单", icon: Route },
-  { path: "/gallery", title: "工作模式", icon: PanelsTopLeft },
-  { path: "/themes", title: "配色设置", icon: Palette },
+const navGroups = [
+  { title: "总览与问答", items: [
+    { path: "/", title: "工作台概览", icon: LayoutDashboard },
+    { path: "/knowledge", title: "知识库问答", icon: Search },
+    { path: "/studio", title: "三模式工作室", icon: PanelsTopLeft },
+  ] },
+  { title: "Agent 实践", items: [
+    { path: "/incidents", title: "故障诊断", icon: Activity },
+    { path: "/documents", title: "工程文档", icon: LibraryBig },
+    { path: "/practice", title: "知识练习", icon: ListChecks },
+  ] },
+  { title: "资料与观测", items: [
+    { path: "/library", title: "资料与记忆", icon: LibraryBig },
+    { path: "/observability", title: "评估与运行观测", icon: Activity },
+  ] },
+  { title: "界面与模式", items: [
+    { path: "/gallery", title: "工作模式", icon: PanelsTopLeft },
+    { path: "/themes", title: "配色设置", icon: Palette },
+  ] },
 ];
+const sections = navGroups.flatMap(group => group.items);
 const title = computed(
   () => sections.find((s) => s.path === route.path)?.title ?? "工作台",
 );
@@ -73,15 +83,20 @@ function retrySession() {
       >
       <div class="workspace-label">{{ isGuest ? '公开项目空间' : '我的项目空间' }}</div>
       <nav aria-label="工作台导航">
-        <RouterLink
-          v-for="item in sections"
-          :key="item.path"
-          :to="item.path"
-          class="nav-link"
-          :class="{ active: route.path === item.path }"
-          ><component :is="item.icon" :size="19" /><span>{{ item.title }}</span
-          ><span v-if="route.path === item.path" class="nav-dot"></span
-        ></RouterLink>
+        <div v-for="group in navGroups" :key="group.title" class="nav-group" role="group" :aria-label="group.title">
+          <h2 class="nav-group-title">{{ group.title }}</h2>
+          <RouterLink
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="nav-link"
+            :class="{ active: route.path === item.path }"
+          >
+            <component :is="item.icon" :size="19" aria-hidden="true" />
+            <span>{{ item.title }}</span>
+            <span v-if="route.path === item.path" class="nav-dot"></span>
+          </RouterLink>
+        </div>
       </nav>
       <div class="sidebar-note">
         <span class="eyebrow">全链路 Agent 工程栈</span>
@@ -107,7 +122,9 @@ function retrySession() {
           <template v-else><span>{{user?.username}}</span><ElButton text @click="signOut">退出</ElButton></template>
           <ElButton text :loading="refreshing" @click="refresh"
             >刷新连接</ElButton
-          ><a
+          >
+          <button type="button" class="topbar-guide" aria-haspopup="dialog" :aria-expanded="isOpen" @click="openGuide">快速上手</button>
+          <a
             href="/docs"
             target="_blank"
             rel="noopener noreferrer"
@@ -135,4 +152,5 @@ function retrySession() {
       </footer>
     </div>
   </div>
+  <QuickStartDrawer :open="isOpen" :is-guest="isGuest" @close="closeGuide" />
 </template>

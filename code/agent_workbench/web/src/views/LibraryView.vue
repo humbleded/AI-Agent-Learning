@@ -73,6 +73,7 @@ onBeforeUnmount(()=>{disposed=true;clearTimeout(timer)})
 <div class="control-grid">
 <section class="panel control-panel">
   <h2>长期记忆</h2>
+  <p class="field-help">长期记忆按账号隔离。登录后，在「知识库问答」或「三模式工作室」勾选“使用我的长期记忆”，提问时就会参考你保存的记忆来检索资料。</p>
   <form v-if="!isGuest" class="control-form" @submit.prevent="run(save)">
     <label>分类<select v-model="kind"><option v-for="(label,key) in kinds" :key="key" :value="key">{{label}}</option></select></label>
     <label>内容<textarea v-model.trim="content" required rows="3"/></label>
