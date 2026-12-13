@@ -1,4 +1,4 @@
-"""Shared Redis counters, job snapshots and generation-scoped retrieval cache."""
+"""Shared Redis counters and generation-scoped retrieval cache."""
 import hashlib
 import json
 import os
@@ -15,14 +15,18 @@ class BackendUnavailable(RuntimeError):
 class MemoryBackend:
     name = "memory"
 
-    def __init__(self):
+    def __init__(self, *, clock=None):
         self.entries = {}
         self.lock = threading.RLock()
+        self.clock = clock or (lambda: time.monotonic())
+
+    def ping(self):
+        return True
 
     def get(self, key):
         with self.lock:
             value, until = self.entries.get(key, (None, 0))
-            if until <= time.monotonic():
+            if until <= self.clock():
                 self.entries.pop(key, None)
                 return None
             return value
@@ -36,7 +40,14 @@ class MemoryBackend:
                     self.get(expired)
                 if len(self.entries) >= 8192:
                     raise BackendUnavailable("memory capacity reached")
-            self.entries[key] = (value, time.monotonic() + ttl)
+            self.entries[key] = (value, self.clock() + ttl)
+            return True
+
+    def replace_if_current(self, key, expected, value):
+        with self.lock:
+            if self.get(key) != expected or expected is None:
+                return False
+            self.entries[key] = (value, self.entries[key][1])
             return True
 
     def count(self, key, ttl):
@@ -64,11 +75,25 @@ class RedisBackend:
         except RedisError as exc:
             raise BackendUnavailable("redis unavailable") from exc
 
+    def ping(self):
+        return self._run(self.client.ping)
+
     def get(self, key):
         return self._run(self.client.get, key)
 
     def set(self, key, value, ttl, *, nx=False):
         return self._run(self.client.set, key, value, ex=ttl, nx=nx)
+
+    def replace_if_current(self, key, expected, value):
+        # Compare the exact bytes, including the claim nonce. Never revive expired state.
+        script = """
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        local remaining = redis.call('PTTL', KEYS[1])
+        if remaining <= 0 then return 0 end
+        redis.call('PSETEX', KEYS[1], remaining, ARGV[2])
+        return 1
+        """
+        return bool(self._run(self.client.eval, script.strip(), 1, key, expected, value))
 
     def count(self, key, ttl):
         lua = "local n=redis.call('incr',KEYS[1]); if n==1 then redis.call('expire',KEYS[1],ARGV[1]) end; return n"
@@ -94,20 +119,30 @@ def cache_key(category, *parts):
 
 
 def invalidate(tenant):
-    backend().set(cache_key("generation", tenant), secrets.token_hex(16), 86400)
+    if not backend().set(cache_key("generation", tenant), secrets.token_hex(16), 86400):
+        raise BackendUnavailable("generation not updated")
 
 
-def cached_search(tenant, key, compute):
-    store = backend()
-    generation_key = cache_key("generation", tenant)
-    generation = store.get(generation_key)
-    if generation is None:
-        store.set(generation_key, secrets.token_hex(16), 86400, nx=True)
+def cached_search(tenant, key, compute, *, cacheable=lambda result: True):
+    # Only retrieval may bypass Redis. Never suppress errors from compute, authentication or quotas.
+    try:
+        store = backend()
+        generation_key = cache_key("generation", tenant)
         generation = store.get(generation_key)
-    entry = cache_key("retrieval", tenant, generation, key)
-    cached = store.get(entry)
-    if cached is not None:
-        return json.loads(cached)
+        if generation is None:
+            store.set(generation_key, secrets.token_hex(16), 86400, nx=True)
+            generation = store.get(generation_key)
+        entry = cache_key("retrieval", tenant, generation, key)
+        cached = store.get(entry)
+        if cached is not None:
+            return json.loads(cached)
+    except (BackendUnavailable, json.JSONDecodeError):
+        return compute()
     result = compute()
-    store.set(entry, json.dumps(result, ensure_ascii=False), 120)
+    if not cacheable(result):
+        return result
+    try:
+        store.set(entry, json.dumps(result, ensure_ascii=False), 120)
+    except BackendUnavailable:
+        pass
     return result

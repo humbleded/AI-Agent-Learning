@@ -1,4 +1,4 @@
-"""Verify release selection using real Git commits, including deleted paths."""
+"""Verify release selection using real Git trees, including deleted paths."""
 
 from pathlib import Path
 import subprocess
@@ -11,32 +11,31 @@ CLASSIFIER = Path(__file__).with_name("changed-services.py").resolve()
 
 
 class ChangedServicesTest(unittest.TestCase):
-    def test_committed_paths_from_workbench_subdirectory(self):
+    def test_changed_paths_from_workbench_subdirectory(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             workbench = repo / "code/agent_workbench"
             workbench.mkdir(parents=True)
 
             def git(*args):
-                subprocess.run([
-                    "git", "-c", "user.name=CI test", "-c", "user.email=ci@localhost",
-                    "-c", "commit.gpgsign=false", *args,
-                ], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
 
             def write(path):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("sample\n", encoding="utf-8")
 
             def checkpoint(message, expected):
+                nonlocal base
                 git("add", "--all")
-                git("commit", "--allow-empty", "-qm", message)
+                tip = git("write-tree")
                 result = subprocess.check_output(
-                    [sys.executable, CLASSIFIER, "HEAD^", "HEAD"], cwd=workbench, text=True,
+                    [sys.executable, CLASSIFIER, base, tip], cwd=workbench, text=True,
                 )
                 self.assertEqual(result.splitlines(), [expected], message)
+                base = tip
 
             git("init", "-q")
-            git("commit", "--allow-empty", "-qm", "base")
+            base = git("write-tree")
             checkpoint("empty diff", "none")
 
             write(repo / ".github/workflows/workbench-web.yml")
@@ -55,6 +54,13 @@ class ChangedServicesTest(unittest.TestCase):
 
             sample.unlink()
             checkpoint("delete API sample", "api")
+            media = workbench / "api/public_samples/ops-gateway-topology.png"
+            write(media)
+            checkpoint("add public image", "api")
+            media.rename(media.with_name("maintenance-notice.wav"))
+            checkpoint("rename public media", "api")
+            media.with_name("maintenance-notice.wav").unlink()
+            checkpoint("delete public audio", "api")
             write(repo / "code/stage8/incident_change_review_agent/test_incident_graph.py")
             checkpoint("API test", "api")
 

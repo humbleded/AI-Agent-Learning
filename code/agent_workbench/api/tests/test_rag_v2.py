@@ -108,9 +108,20 @@ def test_migration_round_trip(monkeypatch, tmp_path):
     url = "sqlite:///" + (tmp_path / "migration.db").as_posix()
     monkeypatch.setenv("WORKBENCH_DATABASE_URL", url)
     cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0001_rag_catalog")
     engine = sa.create_engine(url)
-    assert sorted(sa.inspect(engine).get_table_names()) == ["alembic_version", "rag_chunks", "rag_documents"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""INSERT INTO rag_documents
+            (tenant, document_id, source_id, origin, title, relative_path, body, fingerprint, input_fields, provider)
+            VALUES ('legacy', 'guide', 's', 'upload', 'test', 'note', 'retained', 'hash', '{}', 'local')""")
+    command.upgrade(cfg, "head")
+    assert sorted(sa.inspect(engine).get_table_names()) == [
+        "alembic_version", "rag_cache_invalidations", "rag_chunks", "rag_documents", "rag_sync_state"]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT body FROM rag_documents").scalar_one() == "retained"
+    command.downgrade(cfg, "0001_rag_catalog")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT body FROM rag_documents").scalar_one() == "retained"
     command.downgrade(cfg, "base")
     assert sa.inspect(engine).get_table_names() == ["alembic_version"]
     engine.dispose()
@@ -234,11 +245,21 @@ def test_invalid_online_rerank_keeps_tenant_fusion_order_and_trace(store, monkey
     assert fallback["source_ids"] == [row["source_id"] for row in found]
 
 
-def test_rerank_timeout_propagates_from_hybrid_search(store, monkeypatch):
+def test_rerank_timeout_degrades_unless_explicitly_strict(store, monkeypatch):
     import httpx
 
     store.put_text("red", "manual", "工单", "工单服务默认端口 8000")
+    monkeypatch.setenv("WORKBENCH_RERANK_TIMEOUT_SECONDS", "1.5")
     store.reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture")
-    monkeypatch.setattr(rag_providers.httpx, "post", Mock(side_effect=httpx.ReadTimeout("timeout")))
+    post = Mock(side_effect=httpx.ReadTimeout("timeout"))
+    monkeypatch.setattr(rag_providers.httpx, "post", post)
+    result = store.retrieve("red", "工单服务", "hybrid")
+    assert result["rerank_degraded"] and result["rerank_reason"] == "reranker_timeout"
+    assert "8000" in result["sources"][0]["excerpt"]
+    assert post.call_args.kwargs["timeout"] == 1.5
+    store.search("red", "工单服务", "hybrid")
+    assert post.call_count == 2  # Retry the provider after a temporary failure.
+    monkeypatch.setenv("WORKBENCH_RERANK_FALLBACK", "0")
+    store.reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture")
     with pytest.raises(httpx.ReadTimeout):
         store.search("red", "工单服务", "hybrid")

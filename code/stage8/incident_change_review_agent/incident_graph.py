@@ -25,8 +25,11 @@ I9 只使用内存 fake、spy 与故障注入，不新增真实 DeepSeek 调用�
 原流式入口保留，产品入口 build_review_graph() 使用持久化线程与图内审批。
 """
 
+from hashlib import sha256
+import json
 import os
-from time import perf_counter
+from time import perf_counter, sleep
+from uuid import uuid4
 from collections.abc import Callable, Iterator
 from operator import add
 from typing import Annotated, Literal, TypedDict
@@ -505,53 +508,126 @@ class ReviewState(TypedDict, total=False):
     handoff: dict
     stop_reason: str
     approval: dict
+    retry_budget: int
+    retries_used: int
+    failure_kind: str
+    comparison_id: str
+    evidence_snapshot_id: str
+    evidence_hash: str
+    generated_proposal: str
     trace: Annotated[list[dict], add]
 
 
-def build_review_graph(checkpointer, read_evidence, reason):
-    """The only external operations are three allowlisted reads and bounded inference."""
+RETRYABLE_ERRORS = frozenset({
+    "diagnostics_busy", "tool_timeout", "tool_transport_error",
+    "model_timeout", "model_transport_error", "model_temporarily_unavailable",
+})
+
+
+def failure_kind(code):
+    if code in {"max_steps_reached", "evidence_insufficient"}:
+        return "business_stop"
+    return "recoverable" if code in RETRYABLE_ERRORS else "permanent_failure"
+
+
+def evidence_digest(evidence):
+    data = json.dumps(evidence, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return sha256(data.encode("utf-8")).hexdigest()
+
+
+def build_review_graph(checkpointer, read_evidence, reason, *, cancelled=lambda: False):
+    """Retry only the failed operation. A reviewer never replays the collector."""
     def stop(reason_code):
-        return {"status": "stopped", "stop_reason": reason_code}
+        if reason_code == "user_cancelled":
+            return {"status": "cancelled", "stop_reason": reason_code}
+        return {"status": "stopped", "stop_reason": reason_code, "failure_kind": failure_kind(reason_code)}
+
+    def run_step(state, name, operation):
+        used = state.get("retries_used", 0)
+        budget = max(0, min(2, state.get("retry_budget", 1)))
+        trace = []
+        attempts = []
+        while True:
+            if cancelled():
+                value, code = None, "user_cancelled"
+                break
+            try:
+                value, tokens, events, code = operation()
+            except (TimeoutError, ConnectionError) as exc:
+                kind = "tool" if name == "collect" else "model"
+                code = kind + ("_timeout" if isinstance(exc, TimeoutError) else "_transport_error")
+                value, tokens = None, None if kind == "model" else 0
+                events = [{"kind": kind, "name": name, "error_code": code, "outcome": "failed"}]
+            trace.extend(events)
+            attempts.append(tokens)
+            if cancelled():
+                code = "user_cancelled"
+                break
+            if code not in RETRYABLE_ERRORS or used >= budget:
+                break
+            used += 1
+            trace.append({"kind": "retry", "name": name, "error_code": code, "outcome": "recoverable",
+                          "retries_used": used, "retry_budget": budget})
+            sleep(0.1 * used)
+        usage = None if None in attempts else sum(attempts)
+        return value, usage, trace, code, used
+
+    def read():
+        evidence, events, error = read_evidence()
+        return evidence, 0, events, error
+
+    def infer(state, role, evidence, handoff):
+        started = perf_counter()
+        return (*run_step(state, role, lambda: reason(role, evidence, handoff, state["provider"])), elapsed(started))
 
     def collect(state: ReviewState):
+        if cancelled():
+            return stop("user_cancelled")
         if state["preset_id"] == "no_signals":
             return stop("evidence_insufficient")
         if state["preset_id"] == "step_limit":
             return stop("max_steps_reached")
         started = perf_counter()
         role = "collector" if state["mode"] == "multi" else "diagnostician"
-        evidence, trace, error = read_evidence()
+        evidence, _, trace, error, used = run_step(state, "collect", read)
+        collection_ms = elapsed(started)
         if error:
             trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
-                          "tokens": 0, "outcome": error})
-            return {**stop(error), "trace": trace}
+                          "collection_ms": collection_ms, "tokens": 0, "outcome": error})
+            return {**stop(error), "trace": trace, "retries_used": used}
+        snapshot = {"evidence": evidence, "evidence_hash": evidence_digest(evidence),
+                    "evidence_snapshot_id": state.get("evidence_snapshot_id") or str(uuid4())}
         if not evidence["service_logs"]["events"]:
             trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
-                          "tokens": 0, "outcome": "evidence_insufficient"})
-            return {**stop("evidence_insufficient"), "evidence": evidence, "trace": trace}
-        checked, usage, model_trace, error = reason(role, evidence, {}, state["provider"])
+                          "collection_ms": collection_ms, "tokens": 0, "outcome": "evidence_insufficient"})
+            return {**stop("evidence_insufficient"), **snapshot, "trace": trace, "retries_used": used}
+        checked, usage, model_trace, error, used, analysis_ms = infer(
+            {**state, "retries_used": used}, role, evidence, {})
         trace.extend(model_trace)
         trace.append({"role": role, "kind": "agent", "elapsed_ms": elapsed(started),
-                      "tokens": usage, "outcome": error or "ok"})
+                      "collection_ms": collection_ms, "analysis_ms": analysis_ms, "tokens": usage,
+                      "outcome": error or "ok"})
+        result = {**snapshot, "trace": trace, "retries_used": used}
         if error:
-            return {**stop(error), "evidence": evidence, "trace": trace}
+            return {**stop(error), **result}
         if role == "collector":
-            return {"status": "reviewing", "evidence": evidence, "trace": trace,
+            return {"status": "reviewing", **result,
                     "handoff": {"from": role, "to": "reviewer", "summary": checked,
                                 "evidence_ids": list(evidence)}}
-        return {"status": "pending", "evidence": evidence, "proposal": checked, "trace": trace}
+        return {"status": "pending", **result, "proposal": checked, "generated_proposal": checked}
 
     def review(state: ReviewState):
         started = perf_counter()
         handoff = state["handoff"]
         if handoff["to"] != "reviewer" or set(handoff["evidence_ids"]) != set(state["evidence"]):
             return stop("invalid_handoff")
-        proposal, usage, trace, error = reason("reviewer", state["evidence"], handoff, state["provider"])
+        proposal, usage, trace, error, used, analysis_ms = infer(state, "reviewer", state["evidence"], handoff)
         trace.append({"role": "reviewer", "kind": "agent", "elapsed_ms": elapsed(started),
-                      "tokens": usage, "outcome": error or "ok"})
+                      "analysis_ms": analysis_ms, "tokens": usage, "outcome": error or "ok"})
         if error:
-            return {**stop(error), "trace": trace}
-        return {"status": "pending", "proposal": proposal, "trace": trace}
+            return {**stop(error), "trace": trace, "retries_used": used}
+        return {"status": "pending", "proposal": proposal, "generated_proposal": proposal,
+                "trace": trace, "retries_used": used}
 
     def approval(state: ReviewState):
         decision = interrupt({"proposal": state["proposal"], "allowed": ["approve", "edit", "reject"]})
@@ -568,8 +644,8 @@ def build_review_graph(checkpointer, read_evidence, reason):
     graph.add_node("approval", approval)
     graph.add_edge(START, "collect")
     graph.add_conditional_edges("collect", lambda s: s["status"],
-                                {"reviewing": "review", "pending": "approval", "stopped": END})
+                                {"reviewing": "review", "pending": "approval", "stopped": END, "cancelled": END})
     graph.add_conditional_edges("review", lambda s: s["status"],
-                                {"pending": "approval", "stopped": END})
+                                {"pending": "approval", "stopped": END, "cancelled": END})
     graph.add_edge("approval", END)
     return graph.compile(checkpointer=checkpointer)

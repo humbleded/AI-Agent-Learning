@@ -1,26 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { onMounted, ref } from "vue";
 import { ArrowRight, FileText, LibraryBig } from "@lucide/vue";
-import { getJson, type DocumentInfo } from "../lib/api";
+import { getJson } from "../lib/api";
 import { isGuest } from "../lib/auth";
+import { useDocumentImport } from "../lib/documentImport";
 import ReadOnlyNotice from "../components/ReadOnlyNotice.vue";
+import DocumentCatalog from "../components/DocumentCatalog.vue";
 const sample = ref<{
   file_name: string;
   content: string;
   metadata: Record<string, unknown>;
   fictional: boolean;
 } | null>(null);
-const docs = ref<DocumentInfo[]>([]);
-const fileErrors = ref<{file_name:string;message:string}[]>([]);
-const importState = ref<"idle" | "loading" | "success" | "failed">("idle");
-const busy = computed(() => importState.value === "loading");
-const importStatus = computed(() => ({
-  idle: "待导入",
-  loading: "正在导入",
-  success: `导入成功 · ${docs.value.length} 张资料卡片`,
-  failed: "导入失败",
-})[importState.value]);
-const message = ref("");
+const { docs, fileErrors, message, busy, importState, importStatus, importAll, retryFailed } = useDocumentImport();
 const sampleError = ref("");
 onMounted(async () => {
   try {
@@ -29,23 +21,6 @@ onMounted(async () => {
     sampleError.value = (e as Error).message;
   }
 });
-async function importFile() {
-  if (busy.value || isGuest.value) return;
-  importState.value = "loading";
-  message.value = "";
-  docs.value = [];
-  fileErrors.value = [];
-  try {
-    const result = await getJson<{documents:DocumentInfo[];file_errors:{file_name:string;message:string}[]}>("/api/rag/import",{method:"POST"});
-    docs.value=result.documents;
-    fileErrors.value=result.file_errors;
-    if (!docs.value.length) throw new Error("工作流没有返回资料，请检查导入结果后重试。");
-    importState.value = "success";
-  } catch (e) {
-    message.value = (e as Error).message;
-    importState.value = "failed";
-  }
-}
 </script>
 <template>
   <div class="page-intro">
@@ -66,6 +41,7 @@ async function importFile() {
     </div>
   </div>
   <ReadOnlyNotice v-if="isGuest" detail="可以阅读内置工程文档。登录账号后可导入资料，并查看导入结果。" />
+  <DocumentCatalog v-else :importing-samples="busy" />
   <div class="document-flow">
     <span>样本文件</span><ArrowRight :size="16" /><span>提取原文</span
     ><ArrowRight :size="16" /><span>切片与索引</span
@@ -89,14 +65,16 @@ async function importFile() {
         size="large"
         :loading="busy"
         :disabled="busy"
-        @click="importFile"
+        @click="importAll"
         >{{ busy ? "正在导入" : "通过工作流导入" }} <ArrowRight :size="16"
       /></ElButton>
     </section>
     <section v-if="!isGuest" class="panel">
       <div class="panel-heading">
-        <h2>工作流返回的资料</h2>
-        <span class="counter">{{ importStatus }}</span>
+        <h2>导入结果</h2>
+        <ElTag :type="importState === 'success' ? 'success' : importState === 'failed' ? 'danger' : importState === 'partial' ? 'warning' : 'info'">
+          {{ importStatus }}
+        </ElTag>
       </div>
       <ElAlert
         v-if="message"
@@ -105,14 +83,27 @@ async function importFile() {
         :closable="false"
         show-icon
       />
-      <p v-for="f in fileErrors" :key="f.file_name" role="alert">{{f.file_name}} · {{f.message}}</p>
-      <div v-if="!docs.length" class="empty-state">
+      <p v-if="message && fileErrors.length" class="field-help">重试结果待确认，下面保留上次收到的文件结果。</p>
+      <section v-if="fileErrors.length" class="import-errors" aria-label="导入失败的文件">
+        <article v-for="file in fileErrors" :key="file.file_name">
+          <div>
+            <strong>{{ file.file_name }}</strong>
+            <p>{{ file.message }}（{{ file.code }}）</p>
+            <p v-if="file.previous_retained">已保留旧版，仍可检索原有内容。</p>
+            <p v-else-if="file.previous_retained === false">未入库，没有可保留的旧版。</p>
+          </div>
+          <ElButton :disabled="busy" :aria-label="`重试 ${file.file_name}`" @click="retryFailed(file.file_name)">重试</ElButton>
+        </article>
+        <ElButton v-if="fileErrors.length > 1" type="primary" plain :disabled="busy" @click="retryFailed()">重试全部失败文件</ElButton>
+      </section>
+      <div v-if="!docs.length && !fileErrors.length" class="empty-state">
         <LibraryBig :size="38" />
-        <h3>{{ importState === "loading" ? "工作流正在读取资料" : importState === "failed" ? "本次没有导入成功" : "等待真实导入结果" }}</h3>
-        <p>{{ importState === "loading" ? "收到真实结果后，这里会展示正文与来源。" : importState === "failed" ? "请根据上方错误检查文件或工作流，再点击导入重试。" : "点击“通过工作流导入”，运行当前的文档读取流程。" }}</p>
+        <h3>{{ busy ? "工作流正在读取资料" : message ? "暂时无法确认保存结果" : "等待导入" }}</h3>
+        <ElButton v-if="message" @click="importAll">重试导入</ElButton>
+        <p v-else>{{ busy ? "完成后，这里会展示正文与来源。" : "点击“通过工作流导入”，读取样本文件。" }}</p>
       </div>
       <article v-for="(doc, index) in docs" :key="index" class="document-card">
-        <ElTag size="small">Document {{ index + 1 }}</ElTag>
+        <ElTag size="small">{{ doc.metadata.source }} · 片段 {{ Number(doc.metadata.chunk_index) + 1 }}</ElTag>
         <pre>{{ doc.page_content }}</pre>
         <div class="metadata">
           <strong>来源、版本与位置</strong>
@@ -122,3 +113,26 @@ async function importFile() {
     </section>
   </div>
 </template>
+<style scoped>
+.import-errors {
+  display: grid;
+  gap: 12px;
+  margin: 16px 0;
+}
+.import-errors article {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.import-errors p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+}
+</style>

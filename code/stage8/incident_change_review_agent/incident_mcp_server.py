@@ -7,12 +7,29 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 
-server = FastMCP("workbench-incident")
 logger = logging.getLogger("workbench.incident.audit")
 Service = Literal["payment"]
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+
+
+class IncidentServer(FastMCP):
+    async def call_tool(self, name, arguments):
+        # FastMCP's argument mapper otherwise drops extra fields and coerces JSON strings.
+        allowed = {"service", "limit"} if name == "service_logs" else {"service"}
+        if name not in {"service_logs", "config_snapshot", "health_status"}:
+            raise ValueError("tool_denied")
+        if (set(arguments) - allowed or arguments.get("service") != "payment"
+                or ("limit" in arguments and type(arguments["limit"]) is not int)):
+            logger.warning("incident_read tool=%s outcome=invalid_arguments", name)
+            raise ValueError("tool_arguments_invalid")
+        return await super().call_tool(name, arguments)
+
+
+server = IncidentServer("workbench-incident")
 
 
 class StrictModel(BaseModel):
@@ -66,7 +83,7 @@ def read_snapshot(tool: str) -> tuple[Snapshot, str]:
     return snapshot, origin
 
 
-@server.tool()
+@server.tool(annotations=READ_ONLY)
 def service_logs(service: Service, limit: Annotated[int, Field(ge=1, le=10)] = 5) -> dict:
     """Read bounded, structured events for the selected service."""
     snapshot, source = read_snapshot("service_logs")
@@ -74,14 +91,14 @@ def service_logs(service: Service, limit: Annotated[int, Field(ge=1, le=10)] = 5
             "events": [entry.model_dump() for entry in snapshot.logs[-limit:]]}
 
 
-@server.tool()
+@server.tool(annotations=READ_ONLY)
 def config_snapshot(service: Service) -> dict:
     """Read timeout and pool size from the same diagnostic snapshot."""
     snapshot, source = read_snapshot("config_snapshot")
     return {"source": source, "service": service, **snapshot.config.model_dump()}
 
 
-@server.tool()
+@server.tool(annotations=READ_ONLY)
 def health_status(service: Service) -> dict:
     """Read the service health recorded in the snapshot."""
     snapshot, source = read_snapshot("health_status")

@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from platform_auth import principal
+from rag_providers import terms
 
 router = APIRouter(prefix="/api/memory")
 _schema_lock = threading.Lock()
@@ -37,12 +38,30 @@ CREATE TABLE IF NOT EXISTS imports(
  title TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL,
  source_id TEXT, updated_at INTEGER NOT NULL, lease TEXT);
 CREATE INDEX IF NOT EXISTS imports_pending ON imports(status,updated_at);
+CREATE INDEX IF NOT EXISTS imports_owner ON imports(tenant,owner,updated_at DESC,id);
+-- Existing queues retain their original rows. A legacy job gets its run record on first claim.
+CREATE TABLE IF NOT EXISTS import_runs(
+ job_id TEXT PRIMARY KEY REFERENCES imports(id) ON DELETE CASCADE,
+ request_key TEXT UNIQUE, payload_hash TEXT,
+ attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0,
+ error_code TEXT);
 CREATE TABLE IF NOT EXISTS studio_tasks(
  id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL,
  title TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT,
  sources_json TEXT NOT NULL, steps_json TEXT NOT NULL, index_stats_json TEXT,
  error TEXT, error_next_step TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS studio_tasks_owner ON studio_tasks(tenant,owner,updated_at DESC);
+CREATE TABLE IF NOT EXISTS studio_runs(
+ task_id TEXT PRIMARY KEY REFERENCES studio_tasks(id) ON DELETE CASCADE,
+ trace_id TEXT NOT NULL, deadline INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS studio_deadlines ON studio_runs(deadline);
+CREATE TABLE IF NOT EXISTS security_accounts(
+ username TEXT PRIMARY KEY, tenant TEXT NOT NULL, role TEXT NOT NULL,
+ credential_tag TEXT NOT NULL, token_version INTEGER NOT NULL, session_version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS security_audit(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, created_at_ms INTEGER NOT NULL, tenant TEXT,
+ actor TEXT, event TEXT NOT NULL, status INTEGER NOT NULL, target TEXT, reason TEXT, client_tag TEXT);
+CREATE INDEX IF NOT EXISTS security_audit_tenant ON security_audit(tenant,id DESC);
 """
 
 
@@ -53,6 +72,7 @@ def database():
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA foreign_keys=ON")
         with _schema_lock:
             if path not in _initialized:
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -120,18 +140,72 @@ def memories(request: Request):
         return {"items": [dict(row) for row in _active(conn, principal(request))]}
 
 
-def memory_terms(user, question: str = ""):
-    """Personalization can boost recall only. No memory text is sent to a model as instructions."""
+MIN_MEMORY_COVERAGE = .25
+_common = {"如何", "怎么", "什么", "么是", "是什", "使用", "可以", "请问", "应该", "需要", "the", "is", "to",
+           "how", "what", "in", "of", "and", "for", "with", "can", "do", "my", "on"}
+
+
+def _keywords(text):
+    normalized = unicodedata.normalize("NFKC", text)
+    return {term for term in terms(normalized) if len(term) >= 2 and term not in _common}
+
+
+def _relevant(user, question):
+    query = _keywords(question)
+    if user.role == "guest" or not query:
+        return []
+    matches = []
     with database() as conn:
-        rows = list(_active(conn, user))
-    query = set(re.findall(r"[a-z0-9_-]+|[\u3400-\u9fff]", question.casefold()))
-    def overlap(row):
-        return len(query.intersection(re.findall(r"[a-z0-9_-]+|[\u3400-\u9fff]", row["content"].casefold())))
-    ranked = sorted(rows, key=overlap, reverse=True)
+        for row in _active(conn, user):
+            words = _keywords(row["content"])
+            hits = len(query & words)
+            if hits / len(query) >= MIN_MEMORY_COVERAGE:
+                matches.append((hits, row, words))
+    return sorted(matches, key=lambda match: match[0], reverse=True)[:4]
+
+
+def memory_terms(user, question: str = ""):
+    """Legacy local callers only. Never append extracted terms to a provider's query."""
     words = []
-    for row in ranked[:4]:
+    for _, row, _ in _relevant(user, question):
         words.extend(re.findall(r"[\w-]{2,32}", row["content"], flags=re.UNICODE)[:4])
     return list(dict.fromkeys(words))[:12]
+
+
+class MemoryContext:
+    """Local personalization for one question. Only non-content receipts survive a search."""
+
+    def __init__(self, user, question):
+        self.user = user
+        self.question = question
+        self.used = {}
+
+    def weight(self, tenant, result):
+        # Re-read live rows after provider calls and even on a cache hit. Leave fallback order intact.
+        sources = result["sources"]
+        if tenant != self.user.tenant or not sources or result["rerank_degraded"]:
+            return result
+        matches = _relevant(self.user, self.question)
+        if not matches:
+            return result
+        documents = [_keywords(card["title"] + " " + card["excerpt"]) for card in sources]
+        scores = [0.0] * len(documents)
+        for hits, row, words in matches:
+            overlaps = [len(words & document) for document in documents]
+            if not any(overlaps):
+                continue
+            count = sum(score > 0 for score in overlaps)
+            self.used[row["id"]] = {"id": row["id"], "kind": row["kind"],
+                                    "reason": f"与提问有 {hits} 个共同关键词，为 {count} 条相关资料在本地加权。"}
+            for i, score in enumerate(overlaps):
+                # Normalizing per memory preserves distinguishing terms even for long shared phrases.
+                scores[i] += score / len(words)
+        # Preserve previous order for ties. Never modify objects held by the shared retrieval cache.
+        order = sorted(range(len(sources)), key=scores.__getitem__, reverse=True)
+        return {**result, "sources": [sources[i] for i in order]}
+
+    def receipt(self):
+        return {"used_memories": list(self.used.values())}
 
 
 @router.post("", status_code=201)

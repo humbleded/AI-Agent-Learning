@@ -123,6 +123,18 @@ for (const member of [false, true]) {
   })
 }
 
+test('guest home offers three read-only replays and disables samples until inventory arrives', async () => {
+  const home = await render('views/HomeView')
+  for (const label of ['历史案例回放', '知识库溯源与拒答', '支付服务诊断与人工审批', '文档部分导入失败与恢复', '不占用共享额度'])
+    assert.ok(home.includes(label), label)
+  assert.equal([...home.matchAll(/<button[^>]*disabled[^>]*>([^<]+)<\/button>/g)]
+    .filter(([, label]) => guestLabels.includes(label)).length, 3)
+  assert.doesNotMatch(home, /thread_id|审批通过|拒绝审批|\/api\//)
+  assert.doesNotMatch(await render('views/HomeView', { member: true }), /历史案例回放/)
+  assert.doesNotMatch(await render('views/LibraryView'), /导入任务历史/)
+  assert.match(await render('views/LibraryView', { member: true }), /导入任务历史/)
+})
+
 test('public prompts retain the wording and file references of the verified samples', async () => {
   const { publicQuestions } = await vite.ssrLoadModule('/src/lib/publicQuestions.ts')
   assert.deepEqual(publicQuestions.map(item => item.question), [
@@ -133,12 +145,19 @@ test('public prompts retain the wording and file references of the verified samp
 })
 
 test('public assets and source files contain no forbidden audience labels', async () => {
-  for (const base of ['src', 'public']) {
-    const entries = await readdir(join(root, base), { recursive: true, withFileTypes: true })
+  // Include HTML, declarations and (when supplied) the actual clean build. Allow for spacing in UI labels.
+  const forbidden = /面[\s\u200B]*试[\s\u200B]*官|interview[\s\u200B]*er/i
+  for (const file of ['index.html', 'env.d.ts']) {
+    assert.doesNotMatch(await readFile(join(root, file), 'utf8'), forbidden, file)
+  }
+  const folders = [join(root, 'src'), join(root, 'public')]
+  if (process.env.WORKBENCH_TEST_WEB_DIST) folders.push(process.env.WORKBENCH_TEST_WEB_DIST)
+  for (const base of folders) {
+    const entries = await readdir(base, { recursive: true, withFileTypes: true })
     for (const entry of entries) {
       if (!entry.isFile()) continue
       const path = join(entry.parentPath, entry.name)
-      assert.doesNotMatch(await readFile(path, 'utf8'), /面试官|interviewer/i, path)
+      assert.doesNotMatch(await readFile(path, 'utf8'), forbidden, path)
     }
   }
 })

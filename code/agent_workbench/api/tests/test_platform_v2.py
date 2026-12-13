@@ -116,6 +116,33 @@ def test_public_workspace_session_and_source_isolation(setup):
         assert client.get(path).status_code == 403
 
 
+def test_public_inventory_and_replay_permissions(setup):
+    from main import app
+    from seed_public_samples import SAMPLES
+
+    client = TestClient(app)
+    token = client.post("/api/auth/guest").json()["access_token"]
+    client.headers["Authorization"] = "Bearer " + token
+    status = "/api/knowledge/status"
+    assert client.get(status).json()["public_samples"] == []
+    store = get_store(offline_only=True)
+    store.put_text("red", "public-quickstart", "测试资料", "TICKET_PORT=1234")
+    assert client.get(status).json()["public_samples"] == []
+    source = seed_interview()
+    assert client.get(status).json()["public_samples"] == ["quickstart.md"]
+    # A real decoded image with only metadata must not activate the vision question.
+    name = "ops-gateway-topology.png"
+    media.persist(auth.PUBLIC_GUEST, name, "image/png", (SAMPLES / name).read_bytes())
+    assert client.get(status).json()["public_samples"] == ["quickstart.md"]
+    store.delete(auth.PUBLIC_GUEST.tenant, "public-quickstart")
+    assert client.get(status).json()["public_samples"] == []
+    assert cache.backend().get(cache.cache_key("guest-day", auth.PUBLIC_GUEST.tenant)) is None
+    for path in ("/api/knowledge/debug", "/api/knowledge/sync", "/api/rag/documents",
+                 "/api/incidents/runs", "/api/incidents/runs/example/resume", "/api/imports/example/retry"):
+        assert client.post(path).status_code == 403
+    assert client.delete("/api/rag/documents/" + source).status_code == 403
+
+
 def test_guest_library_only_reads_public_media_and_own_memories(setup):
     client, _, _ = setup
     guest = auth.PUBLIC_GUEST

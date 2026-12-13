@@ -244,7 +244,10 @@ def persist(user, name, content_type, data, *, required_provider=None):
             return record(conn.execute("SELECT * FROM media WHERE tenant=? AND id=?",(user.tenant,media_id)).fetchone())
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ValueError) and exc.args == ("tenant_chunk_limit_exceeded",):
+            raise HTTPException(409, {"code": "TENANT_CHUNK_LIMIT_EXCEEDED",
+                                      "message": "租户资料片段已达上限，请释放空间后重试。"}) from None
         raise HTTPException(503, "媒体索引暂时不可用，可以重新上传同一文件。") from None
     finally:
         with database() as conn:

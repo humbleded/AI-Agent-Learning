@@ -1,17 +1,30 @@
-"""Private per-account snapshots of the studio's question, stream events and citations."""
+"""Account-scoped studio history. Producers own state transitions independently of SSE readers."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from contextvars import copy_context
 import json
+import logging
+from queue import Empty, SimpleQueue
+import sqlite3
+import threading
 import time
 from typing import Annotated, Literal
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from platform_auth import principal
 from platform_storage import database
+import telemetry
 
 router = APIRouter(prefix="/api/studio/tasks")
 HISTORY_LIMIT = 100
+RUN_SECONDS = 300
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="studio")
+_slots = threading.BoundedSemaphore(4)
 SUMMARY = "id, title, status, created_at, updated_at"
 Count = Annotated[int, Field(ge=0, le=2**31 - 1)]
 
@@ -35,6 +48,11 @@ class Step(StudioFields):
 
 
 class IndexStats(StudioFields):
+    sync_status: Literal["never", "running", "failed", "complete", "partial", "unavailable", "limit_exceeded"] | None = None
+    last_success_at: int | None = Field(default=None, ge=0)
+    index_failed_count: Count | None = None
+    scan_status: Literal["complete", "partial", "unavailable", "limit_exceeded"] | None = None
+    capacity_error: Literal["TENANT_CHUNK_LIMIT_EXCEEDED"] | None = None
     candidate_count: Count
     read_count: Count
     read_failed_count: Count
@@ -44,7 +62,22 @@ class IndexStats(StudioFields):
     skipped_count: Count
 
 
+class CitationCheck(StudioFields):
+    claim_count: Count
+    unsupported_count: Count
+    coverage: float | None = Field(ge=0, le=1)
+    warnings: list[Annotated[str, Field(max_length=160)]] = Field(max_length=8)
+    offsets: dict[Annotated[str, Field(pattern=r"^K[1-8]$")], Count] = Field(max_length=8)
+
+
+class UsedMemory(StudioFields):
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    kind: Literal["preference", "semantic", "episodic", "procedural"]
+    reason: str = Field(min_length=1, max_length=100)
+
+
 class Result(StudioFields):
+    used_memories: list[UsedMemory] | None = Field(default=None, max_length=8)
     answer: str = Field(min_length=1, max_length=16000)
     sources: list[Source] = Field(max_length=8)
     refused: bool
@@ -54,6 +87,10 @@ class Result(StudioFields):
     answer_provider: str | None = Field(default=None, max_length=128)
     mode: Literal["hybrid", "bm25"] | None = None
     tokens: Count | None = None
+    model_calls: Count | None = None
+    citation_check: CitationCheck | None = None
+    rerank_degraded: bool = False
+    rerank_reason: str | None = Field(default=None, max_length=64)
 
 
 class TaskSnapshot(StudioFields):
@@ -97,6 +134,9 @@ def _detail(conn, keys):
     if row is None:
         raise HTTPException(404, "未找到这条工作室任务。")
     task = dict(row)
+    run = conn.execute("SELECT trace_id FROM studio_runs WHERE task_id=:id", keys).fetchone()
+    if run:
+        task["trace_id"] = run[0]
     for field in ("result", "sources", "steps", "index_stats"):
         value = task.pop(field + "_json")
         task[field] = json.loads(value) if value is not None else None
@@ -113,32 +153,43 @@ def _write_time(conn, owner):
 @router.get("")
 def list_tasks(request: Request):
     with database() as conn:
+        _expire(conn)
         rows = conn.execute(f"SELECT {SUMMARY} FROM studio_tasks WHERE tenant=:tenant AND owner=:owner"
                             " ORDER BY updated_at DESC LIMIT :limit", {**_owner(request), "limit": HISTORY_LIMIT})
-        return {"items": [dict(row) for row in rows]}
+        return {"items": [dict(row) for row in rows], "server_stream": True}
 
 
 @router.get("/{task_id}")
 def read_task(task_id: str, request: Request):
     with database() as conn:
+        _expire(conn)
         return _detail(conn, {**_owner(request), "id": task_id})
 
 
 @router.post("", status_code=201)
 def create_task(body: TaskSnapshot, request: Request):
-    owner = _owner(request)
+    return _create(body, _owner(request))
+
+
+def _create(body, owner, trace_id=None):
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _expire(conn)
         keys = {**owner, "id": uuid.uuid4().hex, "now": _write_time(conn, owner)}
         conn.execute("""
             INSERT INTO studio_tasks(id, tenant, owner, title, question, status, result_json, sources_json,
                                      steps_json, index_stats_json, error, error_next_step, created_at, updated_at)
             VALUES (:id,:tenant,:owner,:title,:question,:status,:result_json,:sources_json,
                     :steps_json,:index_stats_json,:error,:error_next_step,:now,:now)""", {**keys, **body.columns()})
+        if trace_id:
+            conn.execute("INSERT INTO studio_runs(task_id,trace_id,deadline) VALUES (?,?,?)",
+                         (keys["id"], trace_id, int(time.time()) + RUN_SECONDS))
+        # Never evict an active producer. Free a slot from the oldest finished or legacy records.
         conn.execute("""
             DELETE FROM studio_tasks WHERE id IN (
                 SELECT id FROM studio_tasks WHERE tenant=:tenant AND owner=:owner
-                ORDER BY updated_at DESC LIMIT -1 OFFSET :limit)""", {**owner, "limit": HISTORY_LIMIT})
+                ORDER BY (status='running' AND id IN (SELECT task_id FROM studio_runs)) DESC,
+                         updated_at DESC LIMIT -1 OFFSET :limit)""", {**owner, "limit": HISTORY_LIMIT})
         return _detail(conn, keys)
 
 
@@ -148,19 +199,190 @@ def update_task(task_id: str, body: TaskSnapshot, request: Request):
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         keys = {**owner, "id": task_id, "now": _write_time(conn, owner)}
-        conn.execute("""
-            UPDATE studio_tasks SET title=:title, question=:question, status=:status, result_json=:result_json,
-                sources_json=:sources_json, steps_json=:steps_json, index_stats_json=:index_stats_json,
-                error=:error, error_next_step=:error_next_step, updated_at=:now
-            WHERE tenant=:tenant AND owner=:owner AND id=:id""", {**keys, **body.columns()})
+        if _detail(conn, keys).get("trace_id"):
+            raise HTTPException(409, "服务端执行的任务不能由浏览器改写。")
+        _update(conn, keys, body)
         return _detail(conn, keys)
 
 
 @router.delete("/{task_id}", status_code=204)
 def delete_task(task_id: str, request: Request):
     with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _expire(conn)
+        task = _detail(conn, {**_owner(request), "id": task_id})
+        if task.get("trace_id") and task["status"] == "running":
+            raise HTTPException(409, "请先停止任务。")
         deleted = conn.execute("DELETE FROM studio_tasks WHERE tenant=:tenant AND owner=:owner AND id=:id",
                                {**_owner(request), "id": task_id})
         if not deleted.rowcount:
             raise HTTPException(404, "未找到这条工作室任务。")
     return Response(status_code=204)
+
+
+def _update(conn, keys, body):
+    conn.execute("""
+        UPDATE studio_tasks SET title=:title, question=:question, status=:status, result_json=:result_json,
+            sources_json=:sources_json, steps_json=:steps_json, index_stats_json=:index_stats_json,
+            error=:error, error_next_step=:error_next_step, updated_at=:now
+        WHERE tenant=:tenant AND owner=:owner AND id=:id""", {**keys, **body.columns()})
+
+
+def _expire(conn):
+    # Also close old clients' abandoned snapshots after a longer grace period.
+    now = int(time.time())
+    conn.execute("""
+        UPDATE studio_tasks SET status='error', error='执行超时或服务中断。',
+            error_next_step='请重新执行。', updated_at=MAX(updated_at+1, ?)
+        WHERE status='running' AND (id IN (SELECT task_id FROM studio_runs WHERE deadline <= ?)
+            OR (updated_at < ? AND id NOT IN (SELECT task_id FROM studio_runs)))""",
+                 (now * 1000, now, (now - 900) * 1000))
+
+
+@asynccontextmanager
+async def recovery_lifespan():
+    async def sweep():
+        while True:
+            try:
+                await asyncio.to_thread(recover)
+            except (sqlite3.Error, OSError):
+                logging.getLogger("workbench").warning("studio recovery unavailable")
+            await asyncio.sleep(30)
+
+    def recover():
+        with database() as conn:
+            _expire(conn)
+
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@router.post("/{task_id}/cancel")
+def cancel(task_id: str, request: Request):
+    keys = {**_owner(request), "id": task_id}
+    with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _expire(conn)
+        task = _detail(conn, keys)
+        if not task.get("trace_id") or task["status"] != "running":
+            raise HTTPException(409, "只能停止正在运行的服务端任务。")
+        conn.execute("""UPDATE studio_tasks SET status='cancelled', updated_at=:now
+                        WHERE tenant=:tenant AND owner=:owner AND id=:id""",
+                     {**keys, "now": _write_time(conn, keys)})
+        telemetry.trace_outcome("cancelled", task_id=task_id)
+        return _detail(conn, keys)
+
+
+def _apply(snapshot, event, data):
+    if event == "step":
+        snapshot["steps"].append(data)
+    elif event == "index":
+        snapshot["index_stats"] = data
+        snapshot["steps"].append({"node": "index", "label":
+            f"本次可检索 {data['indexed_file_count']} 份已入库资料、{data['chunk_count']} 个片段。"})
+    elif event == "retrieval":
+        cards = {s["citation_id"]: s for s in snapshot["sources"]}
+        cards.update({s["citation_id"]: s for s in data["sources"]})
+        snapshot["sources"] = list(cards.values())
+        snapshot["steps"].append({"node": "search", "query": data["query"], "label":
+            f"第 {data['search_count']} 次检索 · 找到 {len(data['sources'])} 个片段"})
+    elif event == "final":
+        snapshot.update(status="completed", sources=data["sources"], result=data)
+    elif event == "error":
+        snapshot.update(status="error", error=data["message"], error_next_step=data.get("next_step"))
+
+
+def _persist(keys, body):
+    with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _expire(conn)
+        row = conn.execute("""SELECT status FROM studio_tasks WHERE tenant=:tenant AND owner=:owner AND id=:id""",
+                           keys).fetchone()
+        if not row or row[0] != "running":
+            return row[0] if row else "cancelled"
+        _update(conn, {**keys, "now": _write_time(conn, keys)}, body)
+    return "saved"
+
+
+def _produce(user, keys, body, parts, queue):
+    try:
+        for part in parts:
+            event, data = part["event"], part["data"]
+            # Build a fresh snapshot so a malformed event cannot poison the last good state.
+            snapshot = body.model_dump(exclude_unset=True)
+            _apply(snapshot, event, data)
+            updated = TaskSnapshot.model_validate(snapshot)
+            state = _persist(keys, updated)
+            if state == "cancelled":
+                telemetry.trace_outcome("cancelled")
+                queue.put(("cancelled", {}))
+                return
+            if state != "saved":
+                raise RuntimeError("execution_expired")
+            body = updated
+            telemetry.knowledge_event(event, data)
+            queue.put((event, data))
+            if event in ("final", "error"):
+                return
+        raise RuntimeError("incomplete_stream")
+    except Exception:
+        failure = {"code": "STUDIO_FAILED", "message": "任务执行中断。", "next_step": "请刷新任务列表后重试。"}
+        try:
+            state = _persist(keys, body.model_copy(update={"status": "error", "error": failure["message"],
+                                                          "error_next_step": failure["next_step"]}))
+            if state == "cancelled":
+                telemetry.trace_outcome("cancelled")
+                queue.put(("cancelled", {}))
+                return
+        except (sqlite3.Error, OSError):
+            logging.getLogger("workbench").warning("studio terminal persistence unavailable")
+        telemetry.knowledge_event("error", failure)
+        queue.put(("error", failure))
+    finally:
+        try:
+            parts.close()
+            telemetry.finish_studio(user)
+        finally:
+            _slots.release()
+            queue.put(None)
+
+
+def start_stream(request, question, parts, encode):
+    if not _slots.acquire(blocking=False):
+        raise HTTPException(503, "执行队列已满，请稍后重试。")
+    queue = SimpleQueue()
+    try:
+        user, owner = principal(request), _owner(request)
+        body = TaskSnapshot(title=question[:80], question=question, status="running", steps=[], sources=[])
+        task = _create(body, owner, telemetry.current_id())
+        keys = {**owner, "id": task["id"]}
+        telemetry.trace_outcome("running", task_id=task["id"])
+        try:
+            _pool.submit(copy_context().run, _produce, user, keys, body, parts, queue)
+        except RuntimeError as exc:
+            telemetry.trace_outcome("error")
+            _persist(keys, body.model_copy(update={"status": "error", "error": "执行服务暂不可用。"}))
+            raise HTTPException(503, "执行服务暂不可用。") from exc
+        telemetry.detach_studio(task["id"])
+    except Exception:
+        _slots.release()
+        raise
+
+    def events():
+        yield encode("task", {"id": task["id"], "updated_at": task["updated_at"]})
+        while True:
+            try:
+                item = queue.get(timeout=1)
+            except Empty:
+                yield ": keep-alive\n\n"
+                continue
+            if item is None:
+                return
+            yield encode(*item)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "X-Task-Id": task["id"], "Cache-Control": "no-store", "X-Accel-Buffering": "no"})

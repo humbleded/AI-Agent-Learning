@@ -63,18 +63,26 @@ class FeatureHash:
 
 
 class LocalRerank:
-    name = "local:term-coverage-v1"
+    name = "local:term-coverage-v2"
 
     def rank(self, query, texts):
         query_terms = set(terms(query))
+        matches = [query_terms.intersection(terms(text)) for text in texts]
+        frequencies = Counter(term for match in matches for term in match)
+
         def score(i):
-            covered = len(query_terms.intersection(terms(texts[i]))) / max(1, len(query_terms))
+            covered = len(matches[i]) / max(1, len(query_terms))
             phrase = query.casefold() in texts[i].casefold()
-            return covered + 0.3 * phrase + 0.25 / (i + 1)
+            # Break equal-coverage ties using discriminative terms, then keep the fusion order.
+            specificity = math.fsum(1 / frequencies[term] for term in matches[i])
+            return covered + 0.3 * phrase, specificity
+
         return sorted(range(len(texts)), key=score, reverse=True)
 
 
 class CompatibleAPI:
+    timeout = 25.0
+
     def __init__(self, kind, default_model, *, key=None, url=None, model=None):
         prefix = "WORKBENCH_" + kind
         self.key = key if key is not None else os.environ[prefix + "_API_KEY"]
@@ -86,7 +94,7 @@ class CompatibleAPI:
         from telemetry import span
         with span("model", "rag." + path.rsplit("/", 1)[-1]) as trace:
             response = httpx.post(self.url + path, headers={"Authorization": "Bearer " + self.key},
-                                  json={"model": self.model, **payload}, timeout=25)
+                                  json={"model": self.model, **payload}, timeout=self.timeout)
             response.raise_for_status()
             try:
                 result = response.json()
@@ -126,6 +134,11 @@ class OnlineRerank(CompatibleAPI):
         self.protocol = os.getenv("WORKBENCH_RERANK_PROTOCOL", "chat")
         if self.protocol not in ("rerank", "chat"):
             raise ValueError("unknown_rerank_protocol")
+        self.timeout = float(os.getenv("WORKBENCH_RERANK_TIMEOUT_SECONDS", "5"))
+        policy = os.getenv("WORKBENCH_RERANK_FALLBACK", "1")
+        if policy not in ("1", "0") or not 0.1 <= self.timeout <= 60:
+            raise ValueError("invalid_rerank_policy")
+        self.fallback = policy == "1"
         self.name += ":" + self.protocol
 
     def rank(self, query, texts):
@@ -164,6 +177,31 @@ class OnlineRerank(CompatibleAPI):
         if sorted(indices) != list(range(len(texts))):
             raise InvalidProviderResponse("reranker_index_invalid")
         return indices
+
+
+def rerank_candidates(provider, query, passages):
+    """Return a validated permutation or the identity order, never exception details."""
+    try:
+        indices = provider.rank(query, passages)
+        if (not isinstance(indices, list) or any(type(i) is not int for i in indices)
+                or sorted(indices) != list(range(len(passages)))):
+            raise InvalidProviderResponse("reranker_index_invalid")
+        return indices, None
+    except InvalidProviderResponse as exc:
+        safe = {"reranker_index_invalid", "reranker_score_invalid", "reranker_response_invalid",
+                "provider_json_invalid", "provider_object_invalid"}
+        reason = str(exc) if str(exc) in safe else "reranker_response_invalid"
+    except (TimeoutError, httpx.TimeoutException):
+        if not getattr(provider, "fallback", True):
+            raise
+        reason = "reranker_timeout"
+    except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.HTTPStatusError) as exc:
+        if not getattr(provider, "fallback", True):
+            raise
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (408, 425, 429, 500, 502, 503, 504):
+            raise
+        reason = "reranker_unavailable"
+    return list(range(len(passages))), reason
 
 
 def providers(offline_only=False):

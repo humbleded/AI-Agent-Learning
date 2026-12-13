@@ -24,9 +24,11 @@ import {
   ZoomIn
 } from '@lucide/vue'
 import RetrievalOptions from '../components/RetrievalOptions.vue'
+import EvidenceSummary from '../components/EvidenceSummary.vue'
 import StudioTaskList from '../components/StudioTaskList.vue'
+import QueryActions from '../components/QueryActions.vue'
 import { isGuest, signOut, user } from '../lib/auth'
-import { publicQuestions } from '../lib/publicQuestions'
+import { blockedQuestion, publicExamples, sampleNotice } from '../lib/publicQuestions'
 import { studioIdentity, useKnowledgeSession, type Source } from '../lib/knowledgeSession'
 import MarkdownText from '../components/MarkdownText.vue'
 import { parseWorkspaceMode, preferredMode } from '../lib/workspaceMode'
@@ -58,6 +60,7 @@ const {
   sourceError,
   refreshStatus,
   ask,
+  stop,
   selectSource,
   activeTask,
   activeTaskId,
@@ -67,10 +70,9 @@ const {
   loadTasks,
   retrySave
 } = useKnowledgeSession()
-const candidateCount = computed(() => status.value?.candidate_count ?? status.value?.file_count ?? 0)
 const scopeLabels: Record<string, string> = { '02-Concepts': '概念笔记', '03-Courses': '课程资料', '05-Papers': '论文资料' }
 const scopeDescription = computed(
-  () => isGuest.value ? '公开工程样本' : status.value?.scopes?.map(scope => scopeLabels[scope] ?? scope).join('、') || '等待后端返回读取范围'
+  () => isGuest.value ? '公开工程样本' : ['当前租户的导入资料', ...(status.value?.scopes ?? []).map(scope => scopeLabels[scope] ?? scope)].join('、')
 )
 const resultTitle = computed(() => {
   if (!result.value) return '最终答案'
@@ -87,7 +89,7 @@ const resultTitle = computed(() => {
   }
 })
 const exampleQuestions = computed(() => isGuest.value
-  ? publicQuestions
+  ? publicExamples(status.value)
   : [
   { label: '工具有结果，流程没继续', question: '工具已经返回了结果，Agent 为什么没有继续回答？我该检查工具结果怎样回填给模型？' },
   { label: '工具失败，该重试还是停止', question: 'Agent 调用工具失败时，哪些情况适合重试，哪些情况应该停止？怎样避免一直重试？' },
@@ -104,7 +106,7 @@ const ExampleQuestions = defineComponent({
           'button',
           {
             type: 'button',
-            disabled: running.value,
+            disabled: running.value || ('disabled' in example && example.disabled),
             title: example.question,
             onClick: () => {
               question.value = example.question
@@ -146,8 +148,19 @@ watch(activeTaskId, () => {
   sourceFilter.value = ''
   drawerTab.value = 'sources'
 })
-function submitQuestion() {
-  if (status.value?.available && !running.value) ask()
+const checking = ref(false)
+const unavailable = computed(() => isGuest.value && blockedQuestion(status.value, question.value))
+async function submitQuestion() {
+  if (running.value || unavailable.value || checking.value) return
+  if (isGuest.value) {
+    checking.value = true
+    try { await refreshStatus() } finally { checking.value = false }
+  }
+  if (status.value?.available && !unavailable.value && !running.value) ask()
+}
+function rerun() {
+  question.value = submittedQuestion.value
+  void submitQuestion()
 }
 
 const SourceCards = defineComponent({
@@ -205,7 +218,7 @@ const QueryComposer = defineComponent({
           disabled: running.value || detailLoading.value,
           maxlength: status.value?.limits?.max_question_chars ?? 1000,
           rows: layout.value === 'canvas' ? 6 : 3,
-          placeholder: isGuest.value ? '例如：工单服务的默认端口是多少？' : '例如：Tool Calling 与多步 Agent 有什么区别？',
+          placeholder: isGuest.value ? '选择可用示例，或就已入库的公开资料提问' : '例如：Tool Calling 与多步 Agent 有什么区别？',
           onInput: (event: Event) => {
             question.value = (event.target as HTMLTextAreaElement).value
           },
@@ -220,7 +233,7 @@ const QueryComposer = defineComponent({
           h('span', 'Ctrl / ⌘ + Enter'),
           h(
             'button',
-            { class: 'studio-run', type: 'submit', disabled: running.value || historyLoading.value || detailLoading.value || !question.value.trim() || !status.value?.available },
+            { class: 'studio-run', type: 'submit', disabled: checking.value || unavailable.value || running.value || historyLoading.value || detailLoading.value || !question.value.trim() || !status.value?.available },
             [
               h(running.value ? LoaderCircle : Send, { size: 15, class: running.value ? 'studio-spin' : '' }),
               running.value ? '正在查询' : '检索并回答'
@@ -228,7 +241,7 @@ const QueryComposer = defineComponent({
           )
         ]),
         h('p', { class: 'studio-data-note' }, isGuest.value
-          ? '按关键词检索公开样本并摘录原文。访客共享 24 小时问答额度。'
+          ? sampleNotice(status.value) || '按关键词检索公开样本并摘录原文。访客共享 24 小时问答额度。'
           : '问题与命中的少量片段发送给已配置的模型，检索在服务端索引中完成。')
       ]
     )
@@ -408,9 +421,9 @@ function resetCanvas() {
       <div>
         <span :class="['studio-connection-dot', { connected: status?.available }]"></span
         ><strong>{{
-          status?.available ? (isGuest ? '公开资料已连接' : '已扫描到候选笔记') : status ? '等待可检索资料' : statusError ? '知识库状态读取失败' : '正在读取知识库状态'
+          status?.available ? (isGuest ? '公开资料已连接' : '已连接资料索引') : status ? '等待可检索资料' : statusError ? '知识库状态读取失败' : '正在读取知识库状态'
         }}</strong
-        ><span v-if="status">{{ isGuest ? `${status.stored_document_count} 份公开资料` : `${candidateCount} 份候选笔记 · 查询时验证读取` }}</span
+        ><span v-if="status">{{ status.stored_document_count }} 份{{ isGuest ? '公开资料' : '已入库资料' }}</span
         ><button @click="refreshStatus" :disabled="running" aria-label="刷新知识库状态"><RefreshCw :size="12" /></button>
       </div>
       <span>同一次查询 · 切换模式保留结果</span>
@@ -423,24 +436,33 @@ function resetCanvas() {
       <button :disabled="running" @click="retrySave">重新保存</button>
     </p>
     <p v-if="detailLoading" class="studio-scope-note" role="status">正在读取任务详情…</p>
-    <p v-else-if="activeTask?.data && activeTask.status === 'running' && !running" class="studio-scope-note">这条任务尚无已保存的结果。可以重新提交问题。</p>
+    <p v-else-if="activeTask?.data && activeTask.status === 'running' && !running" class="studio-scope-note">
+      {{ activeTask.managed ? '服务端任务尚未结束。' : '旧版任务尚无已保存的结果。' }}
+      <button @click="loadTasks">刷新任务状态</button>
+    </p>
+    <QueryActions v-if="activeTask?.data" class="studio-actions" :key="activeTask.id"
+      :running="running || (activeTask.managed && activeTask.status === 'running') || false"
+      :disabled="checking || historyLoading || detailLoading || !status?.available || (isGuest && blockedQuestion(status, submittedQuestion))"
+      :trace-id="activeTask.data.trace_id" :sources="result?.sources ?? []"
+      :cancelled="activeTask.status === 'cancelled'" :stopping="activeTask.stopping" @stop="stop" @rerun="rerun" />
     <div class="studio-scope-note">
       <span :title="status?.scopes?.join('、')">只读范围：{{ scopeDescription }}</span
       ><span v-if="isGuest">公开只读模式</span>
+      <RouterLink v-else to="/documents">管理文档与同步笔记</RouterLink>
     </div>
     <details v-if="indexStats" class="studio-index-status" :open="indexStats.read_failed_count > 0">
       <summary>
         本次资料准备：{{ indexStats.indexed_file_count }} 份资料、{{ indexStats.chunk_count }} 个片段进入检索<span
           v-if="indexStats.read_failed_count"
         >
-          · {{ indexStats.read_failed_count }} 份读取失败</span
+          · 上次同步有 {{ indexStats.read_failed_count }} 份读取失败</span
         >
       </summary>
-      <p>
-        候选 {{ indexStats.candidate_count }} 份 · 读取成功 {{ indexStats.read_count }} 份 · 读取失败 {{ indexStats.read_failed_count }} 份
+      <p v-if="indexStats.scan_status">
+        上次同步候选 {{ indexStats.candidate_count }} 份 · 读取成功 {{ indexStats.read_count }} 份 · 读取失败 {{ indexStats.read_failed_count }} 份
         · 空内容 {{ indexStats.empty_count }} 份 · 按读取规则排除 {{ indexStats.skipped_count }} 项
       </p>
-      <p v-if="indexStats.read_failed_count">读取失败的文件没有参与本次检索。可以检查文件是否可读，再重新查询。</p>
+      <p v-if="indexStats.read_failed_count">读取失败的笔记可能仍使用上一次保存的正文。请检查文件后重新同步。</p>
     </details>
 
     <div class="studio-layout" :class="{ 'drawer-closed': layout === 'cockpit' && !drawerOpen }">
@@ -534,6 +556,7 @@ function resetCanvas() {
               <div class="studio-response-label">
                 <Sparkles :size="17" /><strong>{{ resultTitle }}</strong>
               </div>
+              <EvidenceSummary :result="result" />
               <MarkdownText class="studio-answer-text" :content="result.answer" />
               <p v-if="result.next_step" class="studio-next-step"><strong>下一步：</strong>{{ result.next_step }}</p>
               <div v-if="result.sources.length" class="studio-answer-sources">
@@ -631,7 +654,7 @@ function resetCanvas() {
           ><template v-else-if="selectedNodeId === 'answer'"
             ><h3>{{ resultTitle }}</h3>
             <template v-if="result"
-              ><MarkdownText class="studio-inspector-text" :content="result.answer" />
+              ><EvidenceSummary :result="result" /><MarkdownText class="studio-inspector-text" :content="result.answer" />
               <p v-if="result.next_step" class="studio-next-step"><strong>下一步：</strong>{{ result.next_step }}</p></template
             >
             <p v-else class="studio-inspector-text">还没有收到最终结果。运行后，这里显示后端返回的原始答案。</p></template
@@ -692,6 +715,7 @@ function resetCanvas() {
 </template>
 
 <style scoped>
+.studio-actions { flex-shrink: 0; padding: 8px 20px; background: white; border-bottom: 1px solid var(--st-line); }
 .studio-practice { font-size: 13px; font-weight: 600; white-space: nowrap; color: var(--st-accent, #405976); }
 @media (max-width: 800px) { .studio-practice { margin-left: auto; } }
 </style>

@@ -26,8 +26,11 @@ API_DIR = Path(__file__).resolve().parent
 if str(API_DIR) not in sys.path:
     sys.path.insert(0, str(API_DIR))
 
-from platform_v2 import install_platform, memory_terms, principal
+from platform_v2 import install_platform, principal
+from platform_storage import MemoryContext
+import rag_documents
 import incident_runs
+import studio_tasks
 import telemetry
 
 app = FastAPI(title="Agent 工作台", version="2.0.0")
@@ -64,6 +67,7 @@ def error_response(status: int, code: str, message: str) -> JSONResponse:
 
 practice = load_module("workbench_practice", Path(__file__).with_name("practice.py"))
 app.include_router(practice.router_for(lambda: knowledge_core()))
+app.include_router(rag_documents.router_for(lambda: knowledge_core()))
 app.include_router(incident_runs.router_for(incident_core, span=telemetry.span))
 app.include_router(telemetry.router)
 install_platform(app)
@@ -82,6 +86,42 @@ async def invalid_input(request: Request, exc: RequestValidationError) -> JSONRe
     if request.url.path.startswith("/api/knowledge"):
         return error_response(422, "INVALID_INPUT", "请提供 1–1000 字的问题，并选择有效的检索方式。")
     return error_response(422, "INVALID_INPUT", "输入格式有误，请检查必填字段、类型和长度。")
+
+
+@app.get("/api/health/live")
+def liveness():
+    return {"status": "ok"}
+
+
+@app.get("/api/health/ready")
+def readiness():
+    import platform_cache
+    import platform_storage
+    import rag_v2
+
+    # Probe the actual catalog and job schema, not just an open TCP connection.
+    checks = {"database": False, "state": False, "cache": False}
+    try:
+        with rag_v2.get_store(offline_only=True).engine.connect() as conn:
+            for table in (rag_v2.cards, rag_v2.chunks, rag_v2.invalidations, rag_v2.sync_state):
+                conn.execute(table.select().limit(0))
+        checks["database"] = True
+    except Exception:
+        pass
+    try:
+        with platform_storage.database() as conn:
+            conn.execute("SELECT id FROM imports LIMIT 0")
+            conn.execute("SELECT job_id FROM import_runs LIMIT 0")
+        checks["state"] = True
+    except Exception:
+        pass
+    try:
+        checks["cache"] = bool(platform_cache.backend().ping())
+    except Exception:
+        pass
+    ready = all(checks.values())
+    return JSONResponse({"status": "ready" if ready else "not_ready", "checks": checks},
+                        status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/health")
@@ -146,6 +186,7 @@ def incident_events(state: dict) -> Iterator[str]:
             yield sse("graph_update", part)
         if not result["conclusion"] and not result["stop_reason"]:
             raise ValueError("graph_finished_without_outcome")
+        telemetry.trace_outcome("stopped" if result["stop_reason"] else "completed")
         yield sse("final", {key: result[key] for key in ("conclusion", "stop_reason", "evidence", "step_count")})
     except Exception:
         # 不向浏览器返回 Provider 原始异常、请求对象或配置内容。
@@ -174,10 +215,21 @@ def rag_sample():
         return error_response(500, "RAG_SAMPLE_UNAVAILABLE", "教学资料解析预览暂时不可用。")
 
 
+class SampleRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_names: list[str] = Field(min_length=1, max_length=3)
+
+
 @app.post("/api/rag/import")
-def import_rag(http: Request):
+def import_rag(http: Request, retry: SampleRetry | None = None):
     try:
-        return knowledge_core().import_samples(principal(http).tenant)
+        tenant = principal(http).tenant
+        if retry is not None:
+            from rag_sources import SAMPLES
+            if not set(retry.file_names).issubset(SAMPLES):
+                return error_response(422, "INVALID_INPUT", "只能重试内置样本文件。")
+            return knowledge_core().import_samples(tenant, file_names=retry.file_names)
+        return knowledge_core().import_samples(tenant)
     except Exception:
         return error_response(503, "RAG_IMPORT_FAILED", "无法保存样本文档，请检查数据库及检索组件。")
 
@@ -193,11 +245,44 @@ class KnowledgeRequest(BaseModel):
 def knowledge_status(http: Request):
     try:
         user = principal(http)
-        return knowledge_core().knowledge_status(tenant=user.tenant, offline_only=user.role == "guest")
+        status = knowledge_core().knowledge_status(tenant=user.tenant, offline_only=user.role == "guest")
+        if user.role == "guest":
+            from seed_public_samples import indexed_samples
+            status["public_samples"] = indexed_samples()
+        return status
     except Exception:
         return error_response(503, "KNOWLEDGE_UNAVAILABLE", "知识库连接暂不可用，请检查本地目录和知识库组件依赖。")
 
 
+@app.post("/api/knowledge/debug")
+def debug_knowledge(request: KnowledgeRequest, http: Request):
+    question = request.question.strip()
+    if not question:
+        return error_response(422, "INVALID_INPUT", "请输入要调试的问题。")
+    user = principal(http)
+    try:
+        memory = MemoryContext(user, question) if request.use_memory and user.role != "guest" else []
+        return knowledge_core().debug_retrieval(question, user.tenant, request.mode, memory)
+    except Exception:
+        return error_response(503, "RETRIEVAL_FAILED", "检索调试未完成，请检查索引和检索服务后重试。")
+
+
+def knowledge_parts(core, user, request):
+    question = request.question.strip()
+    try:
+        memory = MemoryContext(user, question) if request.use_memory and user.role != "guest" else []
+        for part in core.stream_knowledge(question, mode=request.mode, tenant=user.tenant,
+                                          memory_context=memory, offline_only=user.role == "guest"):
+            yield part
+            if part["event"] in ("final", "error"):
+                return
+    except Exception:
+        pass
+    yield {"event": "error", "data": {"code": "KNOWLEDGE_RUN_FAILED", "message": "本次知识库查询意外中断。",
+                                     "next_step": "请重试，若持续失败，请检查后端运行状态。已找到的片段仍可查看。"}}
+
+
+@app.post("/api/studio/tasks/stream")
 @app.post("/api/knowledge/stream")
 def query_knowledge(request: KnowledgeRequest, http: Request):
     question = request.question.strip()
@@ -209,19 +294,14 @@ def query_knowledge(request: KnowledgeRequest, http: Request):
         return error_response(503, "KNOWLEDGE_UNAVAILABLE", "知识库组件暂不可用，请检查后端依赖。")
 
     user = principal(http)
+    parts = knowledge_parts(core, user, request)
+    if http.scope["route"].path == "/api/studio/tasks/stream":
+        return studio_tasks.start_stream(http, question, parts, sse)
 
     def events():
-        try:
-            memory = memory_terms(user, question) if request.use_memory and user.role != "guest" else []
-            for part in core.stream_knowledge(question, mode=request.mode, tenant=user.tenant,
-                                              memory_context=memory, offline_only=user.role == "guest"):
-                if part["event"] == "error":
-                    telemetry.trace_error(part["data"]["code"])
-                yield sse(part["event"], part["data"])
-        except Exception:
-            telemetry.trace_error("KNOWLEDGE_RUN_FAILED")
-            yield sse("error", {"code": "KNOWLEDGE_RUN_FAILED", "message": "本次知识库查询意外中断。",
-                                "next_step": "请重试；若持续失败，请检查后端运行状态。已找到的片段仍可查看。"})
+        for part in parts:
+            telemetry.knowledge_event(part["event"], part["data"])
+            yield sse(part["event"], part["data"])
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -229,7 +309,8 @@ def query_knowledge(request: KnowledgeRequest, http: Request):
 @app.get("/api/knowledge/source/{source_id}")
 def knowledge_source(source_id: str, http: Request):
     try:
-        return knowledge_core().read_source(source_id, tenant=principal(http).tenant)
+        user = principal(http)
+        return knowledge_core().read_source(source_id, tenant=user.tenant, offline_only=user.role == "guest")
     except (FileNotFoundError, KeyError, ValueError):
         return error_response(404, "SOURCE_NOT_FOUND", "该原文已不在当前读取范围内，或文件已经移动。请重新检索。")
     except Exception:

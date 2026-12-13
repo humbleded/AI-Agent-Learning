@@ -1,16 +1,14 @@
-"""工作台自由练习。题目、作答和参考答案只保存在当前主 API 的短期内存中。"""
+"""工作台自由练习。题目和反馈仅短期保存在服务端，支持跨 API 实例继续作答。"""
 
-from collections import OrderedDict
-from dataclasses import dataclass, field
 import json
 import random
 from secrets import token_urlsafe
-from threading import Lock
-from time import monotonic
+from time import monotonic, sleep, time
 from typing import Annotated, Literal, TypedDict
 
 from fastapi import APIRouter, Request
 from platform_auth import principal
+from platform_cache import BackendUnavailable, MemoryBackend, backend, cache_key
 from telemetry import span
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
@@ -149,44 +147,104 @@ def ask_json(core, instruction, data):
         raise model_error() from cause
 
 
-@dataclass
-class Turn:
+class Turn(BaseModel):
     draft: Draft
     source: dict
     previous: dict | None = None
     owner: tuple[str, str] = ("", "")
+    vault_source_id: str | None = None
+    document_source_id: str | None = None
     answer: str | None = None
     result: dict | None = None
-    lock: Lock = field(default_factory=Lock)
+    claim: str | None = None
+    claim_until: float = 0
 
 
 class TurnStore:
-    """只在单进程主 API 使用。同一题重传返回首次反馈；答案键永不编码到浏览器标记。"""
+    """Use one fenced claim per question. No open Redis transaction during model I/O."""
+    ttl = 1800
+    lease = 120
+
     def __init__(self):
-        self.entries = OrderedDict()
-        self.lock = Lock()
+        self.local = MemoryBackend(clock=lambda: monotonic())
+
+    def storage(self):
+        shared = backend()  # Production without Redis raises. Never split state during an outage.
+        return self.local if shared.name == "memory" else shared
+
+    @staticmethod
+    def key(token, owner):
+        return f"practice:{owner[0]}:{owner[1]}:{token}"
 
     def put(self, turn):
-        with self.lock:
-            now = monotonic()
-            while self.entries:
-                oldest = next(iter(self.entries.values()))
-                if oldest[0] > now and len(self.entries) < 256:
-                    break
-                self.entries.popitem(last=False)
-            token = token_urlsafe(24)
-            self.entries[token] = (now + 1800, turn)
-            return token
+        storage = self.storage()
+        token = token_urlsafe(24)
+        # A content-free marker distinguishes a foreign question (404) from expiry (422).
+        if not storage.set(cache_key("practice-issued", token), "1", self.ttl, nx=True):
+            raise BackendUnavailable("question token collision")
+        if not storage.set(self.key(token, turn.owner), turn.model_dump_json(), self.ttl, nx=True):
+            raise BackendUnavailable("question not stored")
+        return token
 
-    def get(self, token, owner):
-        with self.lock:
-            entry = self.entries.get(token)
-            if entry and entry[0] > monotonic():
-                if entry[1].owner != owner:
+    def submit(self, core, token, owner, answer):
+        storage = self.storage()
+        key = self.key(token, owner)
+        deadline = monotonic() + 5
+        while True:
+            raw = storage.get(key)
+            if not raw:
+                if storage.get(cache_key("practice-issued", token)):
                     raise PracticeError(404, "PRACTICE_NOT_FOUND", "当前账号没有这道题。")
-                return entry[1]
-            self.entries.pop(token, None)
-        raise PracticeError(422, "PRACTICE_EXPIRED", "这道题已过期，或服务已重新启动。请重新出题。")
+                raise PracticeError(422, "PRACTICE_EXPIRED", "这道题已过期，请重新出题。")
+            try:
+                turn = Turn.model_validate_json(raw)
+            except ValueError as exc:
+                raise BackendUnavailable("invalid practice state") from exc
+            if turn.owner != owner:
+                raise PracticeError(404, "PRACTICE_NOT_FOUND", "当前账号没有这道题。")
+            if turn.answer is not None and answer != turn.answer:
+                raise PracticeError(409, "PRACTICE_ANSWERED", "本题已收到首次作答。请回看反馈或开始下一题。")
+            if turn.claim and turn.claim_until > time():
+                if monotonic() >= deadline:
+                    raise PracticeError(503, "PRACTICE_PENDING", "首次作答仍在批改，请稍后用相同答案重试。")
+                sleep(0.1)
+                continue
+            check_source(core, turn)
+            if turn.result is not None:
+                return turn.result
+            if turn.draft.kind == "choice" and answer not in ("0", "1", "2", "3"):
+                raise PracticeError(422, "INVALID_INPUT", "请选择一个有效选项。")
+            turn.answer, turn.claim, turn.claim_until = answer, token_urlsafe(12), time() + self.lease
+            claimed = turn.model_dump_json()
+            if not storage.replace_if_current(key, raw, claimed):
+                continue
+            try:
+                with tracing_context(enabled=False):
+                    result = grade(core, self, turn, answer)
+                check_source(core, turn)
+                result["source_quote"] = None if result["verdict"] == "continue" else turn.source["quote"]
+            except Exception:
+                # Retain the first answer, but let its owner retry a failed model call immediately.
+                turn.claim, turn.claim_until = None, 0
+                storage.replace_if_current(key, claimed, turn.model_dump_json())
+                raise
+            turn.result, turn.claim, turn.claim_until = result, None, 0
+            if storage.replace_if_current(key, claimed, turn.model_dump_json()):
+                return result
+            # Expired or reclaimed while grading. Re-read the winner, never return a stale grade.
+
+
+def check_source(core, turn):
+    if turn.vault_source_id:
+        require_access(core, turn.owner[0], {turn.vault_source_id})
+    elif turn.document_source_id:
+        from rag_v2 import get_store
+        try:
+            doc = get_store(offline_only=True).read_source(turn.owner[0], turn.document_source_id)
+        except ValueError:
+            doc = None
+        if not doc or turn.source["quote"] not in doc["content"]:
+            raise PracticeError(404, "PRACTICE_NOT_FOUND", "出题资料已移除或更新，请重新出题。")
 
 
 class AuthorState(TypedDict, total=False):
@@ -195,6 +253,13 @@ class AuthorState(TypedDict, total=False):
     sources: list[dict]
     resolved_topic: str
     draft: Draft
+    from_vault: bool
+
+
+def require_access(core, tenant, source_ids):
+    # Check again before sending excerpts to the model and before serving a cached answer.
+    if tenant != core.vault_tenant() or not source_ids.issubset(core.scan_sources().ids):
+        raise PracticeError(404, "PRACTICE_NOT_FOUND", "对应资料已不在当前读取范围内，请重新出题。")
 
 
 def practice_excerpts(core, sources):
@@ -222,7 +287,8 @@ def make_author(get_core):
         core = get_core()
         request, tenant = state["request"], state["tenant"]
         with span("retrieval", "practice.sources") as metric:
-            if tenant == core.vault_tenant():
+            from_vault = tenant == core.vault_tenant()
+            if from_vault:
                 stats = {}
                 index = core.build_index(stats, for_practice=True)
                 if index is None and stats.get("read_failed_count"):
@@ -242,10 +308,13 @@ def make_author(get_core):
             metric["source_ids"] = [s["source_id"] for s in excerpts]
         if not excerpts:
             raise insufficient()
-        return {"sources": excerpts, "resolved_topic": excerpts[0]["title"] if request["random"] else request["topic"]}
+        return {"sources": excerpts, "from_vault": from_vault,
+                "resolved_topic": excerpts[0]["title"] if request["random"] else request["topic"]}
 
     def draft(state):
         request, sources = state["request"], state["sources"]
+        if state["from_vault"]:
+            require_access(get_core(), state["tenant"], {s["source_id"] for s in sources})
         numbered = [{"source": i, "title": s["title"], "lines": dict(enumerate(s["lines"], 1))}
                     for i, s in enumerate(sources, 1)]
         raw = ask_json(get_core(), AUTHOR, {"topic": state["resolved_topic"], "mode": request["mode"],
@@ -277,8 +346,6 @@ def make_author(get_core):
 def grade(core, store, turn, answer):
     q = turn.draft
     if q.kind == "choice":
-        if answer not in ("0", "1", "2", "3"):
-            raise PracticeError(422, "INVALID_INPUT", "请选择一个有效选项。")
         return {"verdict": "correct" if int(answer) == q.correct_index else "incorrect",
                 "feedback": q.rubric, "option_explanations": q.option_explanations,
                 "correct_index": q.correct_index, "next_prompt": None, "question_token": None}
@@ -292,7 +359,10 @@ def grade(core, store, turn, answer):
         next_prompt = "结合这条观察，你接下来会怎样处理？说说判断依据。"
         previous = {"answer": answer, "feedback": feedback, "next_prompt": next_prompt}
         return {"verdict": "continue", "feedback": feedback, "next_prompt": next_prompt,
-                "question_token": store.put(Turn(q, turn.source, previous, owner=turn.owner)), "option_explanations": [], "correct_index": None}
+                "question_token": store.put(Turn(draft=q, source=turn.source, previous=previous, owner=turn.owner,
+                                                 vault_source_id=turn.vault_source_id,
+                                                 document_source_id=turn.document_source_id)),
+                "option_explanations": [], "correct_index": None}
 
     raw = ask_json(core, GRADER, {"kind": q.kind, "prompt": q.prompt, "rubric": q.rubric,
                                  "source": turn.source, "previous_turn": turn.previous, "answer": answer})
@@ -324,22 +394,15 @@ def router_for(get_core):
         material = state["sources"][draft.source - 1]
         source = {"title": material["title"], "excerpt": "\n".join(material["lines"]),
                   "quote": material["lines"][draft.line - 1]}
-        return {"question_token": store.put(Turn(draft, source, owner=(user.tenant, user.username))), "kind": draft.kind, "prompt": draft.prompt,
+        turn = Turn(draft=draft, source=source, owner=(user.tenant, user.username),
+                    vault_source_id=material["source_id"] if state["from_vault"] else None,
+                    document_source_id=None if state["from_vault"] else material["source_id"])
+        return {"question_token": store.put(turn), "kind": draft.kind, "prompt": draft.prompt,
                 "options": draft.options, "source_title": source["title"], "topic": state["resolved_topic"]}
 
     @router.post("/answers")
     def submit(request: AnswerRequest, http: Request):
         user = principal(http)
-        turn = store.get(request.question_token, (user.tenant, user.username))
-        with turn.lock:
-            if turn.result is not None:
-                if turn.answer != request.answer:
-                    raise PracticeError(409, "PRACTICE_ANSWERED", "本题已收到首次作答。请回看反馈或开始下一题。")
-                return turn.result
-            with tracing_context(enabled=False):
-                result = grade(get_core(), store, turn, request.answer)
-            result["source_quote"] = None if result["verdict"] == "continue" else turn.source["quote"]
-            turn.answer, turn.result = request.answer, result
-            return result
+        return store.submit(get_core(), request.question_token, (user.tenant, user.username), request.answer)
 
     return router

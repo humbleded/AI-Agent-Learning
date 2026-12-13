@@ -64,13 +64,18 @@ def main():
             os.environ["WORKBENCH_STATE_DIR"] = state
             # Jobs normally choose configured providers. Smoke validation stays offline.
             os.environ.pop("WORKBENCH_EMBEDDING_API_KEY", None)
-            job = submit(ImportDocument(title="任务复测",content="真实 Redis 状态检查"),request,BackgroundTasks())
+            body = ImportDocument(title="任务复测", content="任务写入与缓存版本检查")
+            before = redis.get(generation_key)
+            job = submit(body, request, BackgroundTasks())
             cleanup.append("import:"+job["id"])
             drain()
             done = status(job["id"],request)
-            job_key = cache.cache_key("import",tenant,user.username,job["id"])
-            assert json.loads(redis.get(job_key)) == done and done["progress"] == 100 and done["status"] == "succeeded"
-            checks.update(job_status=done["status"], job_progress=100, job_ttl_s=redis.client.ttl(job_key))
+            assert done["progress"] == 100 and done["status"] == "succeeded"
+            assert store.read_source(tenant, done["source_id"])["content"] == body.content
+            assert submit(body, request, BackgroundTasks()) == done and done["attempts"] == 1
+            assert redis.get(generation_key) not in (None, before)
+            checks.update(job_status=done["status"], job_progress=done["progress"],
+                          job_replay_deduplicated=True, job_updated_generation=True)
     finally:
         for doc in cleanup:
             store.delete(tenant,doc)

@@ -27,6 +27,38 @@ MEMORIES = (
 )
 
 
+def indexed_samples():
+    """Public inventory only. A file on disk or a metadata-only row cannot answer a prompt."""
+    tenant = PUBLIC_GUEST.tenant
+    store = get_store(offline_only=True)
+    ready = []
+    if any("默认端口" in text or "TICKET_PORT=" in text for text in store.read_parts(tenant, "public-quickstart")):
+        ready.append("quickstart.md")
+    required = {name: provider for name, _, provider in MEDIA}
+    with database() as conn:
+        rows = conn.execute(
+            "SELECT id,name,provider,description,source_id,kind FROM media "
+            "WHERE tenant=? AND owner=? AND parsed=1 AND source_id IS NOT NULL AND length(body)>0",
+            (tenant, PUBLIC_GUEST.username)).fetchall()
+    for row in rows:
+        name = row["name"]
+        if name in ready or row["provider"] != required.get(name):
+            continue
+        marker = "图像描述：" if row["kind"] == "image" else "音频转写："
+        if not row["description"].partition(marker)[2].strip():
+            continue
+        try:
+            doc = store.read_source(tenant, row["source_id"])
+        except ValueError as exc:
+            if exc.args == ("source_not_found",):
+                continue
+            raise
+        if (doc["title"] == name and doc["content"] == row["description"]
+                and store.read_parts(tenant, "media:" + row["id"])):
+            ready.append(name)
+    return sorted(ready)
+
+
 def seed_memories():
     now = int(time.time())
     user = PUBLIC_GUEST

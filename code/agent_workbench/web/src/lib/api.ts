@@ -32,7 +32,7 @@ export async function getJson<T>(
       data.error?.message ??
         data.detail?.error?.message ??
         data.detail?.message ??
-        "请求失败，请查看后端状态。",
+        (typeof data.detail === "string" ? data.detail : "请求失败，请查看后端状态。"),
     );
   return data as T;
 }

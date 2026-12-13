@@ -14,10 +14,14 @@ import {
 } from "@lucide/vue";
 import { getJson, type Health } from "../lib/api";
 import { isGuest } from "../lib/auth";
+import { availableModes, answerMethod } from "../lib/knowledgeDisplay";
+import type { KnowledgeStatus } from "../lib/knowledgeSession";
 import { useQuickGuide } from "../lib/quickGuide";
+import GuestReplays from "../components/GuestReplays.vue";
+import { publicExamples, sampleNotice } from "../lib/publicQuestions";
 const { isOpen, openGuide } = useQuickGuide();
 const health = ref<Health | null>(null);
-const knowledge = ref<{ available: boolean; file_count: number; stored_document_count: number } | null>(null);
+const knowledge = ref<KnowledgeStatus | null>(null);
 onMounted(async () => {
   try {
     health.value = await getJson<Health>("/api/health");
@@ -52,7 +56,7 @@ onMounted(async () => {
       >
       <h2>把积累的知识，<br />变成此刻的答案。</h2>
       <p>
-        {{ isGuest ? "从公开样本开始提问，查看检索过程，并回到原文核对依据。" : "从自己的笔记开始提问，观察 Agent 怎样查找资料、组织回答，并回到原文核对依据。" }}
+        {{ isGuest ? "从公开样本开始提问，查看检索过程，并回到原文核对依据。" : "从自己的资料开始提问，查看检索过程，并回到原文核对依据。" }}
       </p>
       <div class="hero-actions">
         <RouterLink :to="isGuest ? '/knowledge' : '/studio'" class="primary-link">
@@ -68,25 +72,39 @@ onMounted(async () => {
       <div class="flow-tile">
         <Monitor /><span
           ><strong>提出你的问题</strong
-          ><small>连接已积累的学习笔记</small></span
+          ><small>{{ isGuest ? "查找公开样本" : "查找已授权资料" }}</small></span
         ><span class="flow-index">01</span>
       </div>
       <div class="flow-connector"></div>
       <div class="flow-tile">
         <Workflow /><span
-          ><strong>Agent 调用检索工具</strong
-          ><small>选择搜索词 · 找到相关片段</small></span
+          ><strong>检索相关片段</strong
+          ><small>{{ availableModes(knowledge) }}</small></span
         ><span class="flow-index">02</span>
       </div>
       <div class="flow-connector"></div>
       <div class="flow-tile">
         <Braces /><span
-          ><strong>回答带着原文回来</strong
-          ><small>查看答案 · 核对资料出处</small></span
+          ><strong>查看回答，核对原文</strong
+          ><small>{{ answerMethod(knowledge?.answer_provider) }}</small></span
         ><span class="flow-index">03</span>
       </div>
     </div>
   </section>
+  <section v-if="isGuest" class="panel control-panel public-questions">
+    <h2>从公开样本提问</h2>
+    <p class="field-help">点击示例只填入问题，提交后才使用访客共享的 24 小时 10 次问答额度。</p>
+    <div class="knowledge-examples">
+      <template v-for="item in publicExamples(knowledge)" :key="item.file">
+        <button v-if="item.disabled" disabled>{{ item.label }}</button>
+        <RouterLink v-else :to="{ path: '/knowledge', query: { q: item.question } }">
+          {{ item.label }} <ArrowRight :size="14" />
+        </RouterLink>
+      </template>
+    </div>
+    <p v-if="sampleNotice(knowledge)" class="field-help" role="status">{{ sampleNotice(knowledge) }}</p>
+  </section>
+  <GuestReplays v-if="isGuest" />
   <div class="section-heading">
     <h2>{{ isGuest ? '工作台项目' : '我的项目' }}</h2>
     <span>一个入口，持续接入新的能力</span>
@@ -97,14 +115,14 @@ onMounted(async () => {
         <span class="project-icon teal"><Search :size="25" /></span
         ><ElTag effect="plain">{{
           knowledge?.available
-            ? (isGuest ? `${knowledge.stored_document_count} 份公开资料` : `${knowledge.file_count} 份候选笔记`)
+            ? (isGuest ? `${knowledge.stored_document_count} 份公开资料` : `${knowledge.stored_document_count} 份已入库资料`)
             : "连接状态待确认"
         }}</ElTag>
       </div>
       <h3>{{ isGuest ? '公开知识库' : '我的知识库' }}</h3>
       <p>查找相关资料，查看实际搜索词、答案和原文出处。</p>
       <div class="project-bottom">
-        <span>{{ isGuest ? '公开只读 · PG + pgvector' : '只读连接 · AI-Knowledge' }}</span><ArrowRight :size="19" />
+        <span>{{ availableModes(knowledge) }} · {{ answerMethod(knowledge?.answer_provider) }}</span><ArrowRight :size="19" />
       </div>
     </RouterLink>
     <RouterLink to="/documents" class="project-card"
@@ -170,3 +188,10 @@ onMounted(async () => {
     </RouterLink>
   </div>
 </template>
+
+<style>
+.public-questions { margin-top: 1.25rem; }
+.public-questions a { display: inline-flex; align-items: center; gap: .5rem; background: var(--el-color-primary-light-9); color: var(--el-color-primary-dark-2); padding: .55rem .8rem; border-radius: .5rem; font-size: .86rem; }
+.public-questions button:disabled { cursor: not-allowed; }
+.public-questions p:last-child { margin: .75rem 0 0; }
+</style>

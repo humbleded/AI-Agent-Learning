@@ -162,6 +162,37 @@ def test_random_limits_and_guest_permissions(provider):
     provider.invoke.assert_not_called()
 
 
+def test_practice_answer_cannot_replay_removed_catalog_material(provider, tmp_path, monkeypatch):
+    from rag_v2 import get_store
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "other-team")
+    monkeypatch.delenv("WORKBENCH_DATABASE_URL", raising=False)
+    monkeypatch.setenv("WORKBENCH_DATA_DIR", str(tmp_path))
+    store = get_store(offline_only=True)
+    store.put_text("demo-team", "guide", "导入资料", QUOTE)
+    provider.invoke.return_value = reply({**CHOICE, "line": 1})
+    token = question("choice", random=True).json()["question_token"]
+    assert submit(token, "1").json()["source_quote"] == QUOTE
+    store.delete("demo-team", "guide")
+    denied = submit(token, "1")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    assert QUOTE not in denied.text
+
+
+@pytest.mark.parametrize("revocation", ["tenant", "deleted"])
+def test_practice_cached_answer_obeys_live_source_access(provider, monkeypatch, revocation):
+    provider.invoke.return_value = reply(CHOICE)
+    token = question("choice").json()["question_token"]
+    assert submit(token, "1").json()["source_quote"] == QUOTE
+    if revocation == "tenant":
+        monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "new-owner")
+    else:
+        (api.knowledge_core().VAULT_ROOT / "02-Concepts" / "检索.md").unlink()
+    denied = submit(token, "1")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    assert QUOTE not in denied.text
+    provider.invoke.assert_called_once()
+
+
 def test_evidence_refusal_requested_mode_and_token_expiry(provider, monkeypatch):
     provider.invoke.side_effect = [reply({"kind": "insufficient"}), reply({**OPEN, "kind": "short"}), reply(CHOICE)]
     assert_error(question("auto"), 422, "PRACTICE_NO_EVIDENCE")

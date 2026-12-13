@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import re
 import stat
-from typing import TypedDict
+from typing import Literal, NamedTuple, TypedDict
 from unicodedata import normalize
 
 from dotenv import load_dotenv
@@ -27,7 +27,9 @@ if str(API_DIR) not in sys.path:
     sys.path.insert(0, str(API_DIR))
 
 from rag_sources import import_samples, persist_ingest
-from rag_v2 import get_store
+from rag_evidence import CITATION_GROUP as _CITATION_GROUP, evidence_report
+from rag_v2 import get_store, SyncBusy
+from platform_storage import MemoryContext
 
 
 def vault_tenant():
@@ -45,6 +47,11 @@ RESULTS_PER_SEARCH = 4
 MAX_QUESTION_CHARS = 1000
 MAX_CONTEXT_CHARS = 18000
 EXCLUDED_NAMES = {"readme.md", "index.md", "agents.md", "claude.md"}
+ANSWER_MODEL = "deepseek-v4-pro"
+
+
+def answer_provider(offline_only: bool) -> str:
+    return ANSWER_MODEL if not offline_only and os.getenv("DEEPSEEK_API_KEY", "").strip() else "local:extractive"
 
 
 def is_link_or_hidden(path: Path) -> bool:
@@ -52,22 +59,30 @@ def is_link_or_hidden(path: Path) -> bool:
     return path.name.startswith(".") or stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & (0x400 | 0x2))
 
 
+def source_size(path: Path) -> int | None:
+    """范围外返回 None；读目录、取属性失败必须上报，否则会把故障当成删除。"""
+    relative = path.relative_to(VAULT_ROOT)
+    if not relative.parts or relative.parts[0] not in SCOPES:
+        return None
+    if path.suffix.lower() != ".md" or path.name.lower() in EXCLUDED_NAMES:
+        return None
+    current = VAULT_ROOT
+    if is_link_or_hidden(current):
+        return None
+    for part in relative.parts:
+        current /= part
+        if part in {".", ".."} or is_link_or_hidden(current):
+            return None
+    info = path.stat()
+    if stat.S_ISREG(info.st_mode) and path.resolve(strict=True).is_relative_to(VAULT_ROOT.resolve(strict=True)):
+        return info.st_size
+    return None
+
+
 def safe_file(path: Path) -> bool:
-    """逐级拒绝符号链接、Windows junction/reparse、隐藏项与范围外文件。"""
     try:
-        relative = path.relative_to(VAULT_ROOT)
-        if not relative.parts or relative.parts[0] not in SCOPES:
-            return False
-        if path.suffix.lower() != ".md" or path.name.lower() in EXCLUDED_NAMES:
-            return False
-        current = VAULT_ROOT
-        if is_link_or_hidden(current):
-            return False
-        for part in relative.parts:
-            current /= part
-            if part in {".", ".."} or is_link_or_hidden(current):
-                return False
-        return path.is_file() and path.resolve().is_relative_to(VAULT_ROOT.resolve()) and path.stat().st_size <= MAX_FILE_BYTES
+        size = source_size(path)
+        return size is not None and size <= MAX_FILE_BYTES
     except (OSError, ValueError):
         return False
 
@@ -76,46 +91,142 @@ def source_id(path: Path) -> str:
     return sha256(path.relative_to(VAULT_ROOT).as_posix().encode("utf-8")).hexdigest()[:24]
 
 
-def scan_sources() -> tuple[list[Path], int]:
-    def scan_error(cause: OSError) -> None:
-        # os.walk 默认忽略目录读取异常；不能把无法扫描误报为没有资料。
-        raise cause
+class SourceScan(NamedTuple):
+    paths: list[Path]
+    skipped_count: int
+    status: Literal["complete", "partial", "unavailable", "limit_exceeded"]
+    error: OSError | None = None
 
+    @property
+    def ids(self) -> frozenset[str]:
+        return frozenset(source_id(path) for path in self.paths)
+
+
+def scan_sources(required_scopes: frozenset[str] = frozenset()) -> SourceScan:
+    """只允许完整清单驱动删除。可选目录曾经有索引时，整目录消失也要保留快照。"""
     selected: list[Path] = []
     skipped, total_bytes = 0, 0
-    if not VAULT_ROOT.is_dir() or is_link_or_hidden(VAULT_ROOT):
-        return selected, skipped
+    visited = set()
+    limit_exceeded = False
+    error = None
+    try:
+        if is_link_or_hidden(VAULT_ROOT) or not VAULT_ROOT.is_dir():
+            return SourceScan([], 0, "unavailable")
+    except FileNotFoundError:
+        return SourceScan([], 0, "unavailable")
+    except OSError as cause:
+        return SourceScan([], 0, "unavailable", cause)
+
+    def scan_error(cause: OSError) -> None:
+        # os.walk 默认吞掉子目录错误。其余可读目录仍可检索。
+        nonlocal error
+        error = error or cause
+
     for scope in SCOPES:
         base = VAULT_ROOT / scope
-        if not base.is_dir() or is_link_or_hidden(base):
+        try:
+            if is_link_or_hidden(base) or not base.is_dir():
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as cause:
+            scan_error(cause)
             continue
         for folder, directories, names in os.walk(base, followlinks=False, onerror=scan_error):
-            directories[:] = sorted(name for name in directories if not is_link_or_hidden(Path(folder) / name))
+            visited.add(scope)
+            allowed = []
+            for name in sorted(directories):
+                try:
+                    if not is_link_or_hidden(Path(folder) / name):
+                        allowed.append(name)
+                except OSError as cause:
+                    scan_error(cause)
+            directories[:] = allowed
             for name in sorted(names):
                 path = Path(folder) / name
-                if not safe_file(path):
+                try:
+                    size = source_size(path)
+                except OSError as cause:
+                    scan_error(cause)
                     skipped += 1
                     continue
-                size = path.stat().st_size
-                if len(selected) >= MAX_FILES or total_bytes + size > MAX_TOTAL_BYTES:
+                if size is None:
+                    skipped += 1
+                    continue
+                if size > MAX_FILE_BYTES or len(selected) >= MAX_FILES or total_bytes + size > MAX_TOTAL_BYTES:
+                    limit_exceeded = True
                     skipped += 1
                     continue
                 selected.append(path)
                 total_bytes += size
-    return selected, skipped
+    if not visited:
+        return SourceScan([], skipped, "unavailable", error)
+    if limit_exceeded:
+        return SourceScan(selected, skipped, "limit_exceeded", error)
+    status = "partial" if error or required_scopes - visited else "complete"
+    return SourceScan(selected, skipped, status, error)
+
+
+def scan_catalog(previous: dict) -> SourceScan:
+    known = frozenset(row["relative_path"].partition("/")[0] for row in previous.values())
+    return scan_sources(known.intersection(SCOPES))
+
+
+def visible_vault_ids(store, tenant, *, snapshot=None, identifiers=None):
+    """只复核已索引路径的访问范围和文件属性。问答不遍历目录、不读取正文。"""
+    if tenant != vault_tenant():
+        return frozenset()
+    state = snapshot if snapshot is not None else store.sync_snapshot(tenant)
+    manifest = state["manifest"]
+    # 上一版的已入库文档尚无同步记录，仍须逐一检查路径与当前授权。
+    trusted = set(manifest) if manifest is not None else None
+    visible = set()
+    size = 0
+    for ident, relative_path in store.vault_paths(tenant, identifiers):
+        if trusted is not None and ident not in trusted:
+            continue
+        path = VAULT_ROOT / relative_path
+        try:
+            length = source_size(path)
+            if length is None or length > MAX_FILE_BYTES or source_id(path) != ident:
+                continue
+        except (ValueError, OSError):
+            continue
+        if len(visible) < MAX_FILES and size + length <= MAX_TOTAL_BYTES:
+            visible.add(ident)
+            size += length
+    return frozenset(visible)
 
 
 def knowledge_status(tenant=None, *, offline_only=False) -> dict:
-    paths, skipped = scan_sources() if tenant is None or tenant == vault_tenant() else ([], 0)
     persistent = {}
+    count = skipped = 0
+    has_vault = tenant is None or (not offline_only and tenant == vault_tenant())
     if tenant is not None:
         store = get_store(offline_only)
-        document_count, chunk_count = store.counts(tenant)
-        persistent = {**store.status(), "stored_document_count": document_count, "stored_chunk_count": chunk_count}
-    # 这里只扫描文件；正文是否可读、能否形成片段，要等本次查询实际建立索引。
-    # file_count 保留给已有调用方，含义仍为候选文件数。
-    return {**persistent, "available": bool(paths) or bool(persistent.get("stored_document_count")), "scopes": list(SCOPES) if tenant in (None, vault_tenant()) else [], "candidate_count": len(paths),
-            "file_count": len(paths), "skipped_count": skipped,
+        state = store.sync_snapshot(tenant) if has_vault else None
+        allowed = visible_vault_ids(store, tenant, snapshot=state) if state else ()
+        document_count, chunk_count = store.counts(tenant, vault_ids=allowed)
+        persistent = {**store.status(), "stored_document_count": document_count, "stored_chunk_count": chunk_count,
+                      "answer_provider": answer_provider(offline_only)}
+        if state:
+            count = state["stats"].get("candidate_count", len(allowed))
+            skipped = state["stats"].get("skipped_count", 0)
+            persistent.update(sync_status=state["status"], last_success_at=state["last_success_at"])
+            if "scan_status" in state["stats"]:
+                persistent["scan_status"] = state["stats"]["scan_status"]
+        if offline_only:
+            persistent["modes"] = ["bm25"]
+    else:
+        scan = scan_sources()
+        if scan.error:
+            raise scan.error
+        count, skipped = len(scan.paths), scan.skipped_count
+        persistent["scan_status"] = scan.status
+    # 产品端的候选数取最近一次同步。能否问答取决于当前实际可见的索引。
+    return {**persistent, "available": bool(count if tenant is None else persistent["stored_document_count"]),
+            "scopes": list(SCOPES) if has_vault else [], "candidate_count": count,
+            "file_count": count, "skipped_count": skipped,
             "limits": {"max_searches": MAX_SEARCHES, "results_per_search": RESULTS_PER_SEARCH,
                        "max_question_chars": MAX_QUESTION_CHARS, "max_file_bytes": MAX_FILE_BYTES}}
 
@@ -132,16 +243,14 @@ def read_document(path: Path) -> Document:
     return document
 
 
-def read_source(identifier: str, tenant=None) -> dict:
+def read_source(identifier: str, tenant=None, *, offline_only=False) -> dict:
     if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{24}", identifier):
         raise ValueError("source_not_found")
     if tenant is not None:
         store = get_store(offline_only=True)
-        is_vault = identifier in {r["source_id"] for r in store.catalog(tenant, "vault").values()}
-        if is_vault and (tenant != vault_tenant() or not any(source_id(p) == identifier for p in scan_sources()[0])):
-            raise ValueError("source_not_found")
-        return store.read_source(tenant, identifier)
-    for path in scan_sources()[0]:
+        allowed = visible_vault_ids(store, tenant, identifiers=[identifier]) if not offline_only else ()
+        return store.read_source(tenant, identifier, vault_ids=allowed)
+    for path in scan_sources().paths:
         if source_id(path) == identifier:
             document = read_document(path)
             return {**document.metadata, "content": document.page_content}
@@ -169,14 +278,16 @@ def practice_body(text: str) -> str:
 
 
 def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM25Retriever | None:
-    paths, skipped = scan_sources()
+    scan = scan_sources()
+    if scan.error:
+        raise scan.error
     if stats is None:
         stats = {}
-    stats.update(candidate_count=len(paths), skipped_count=skipped, read_count=0,
+    stats.update(candidate_count=len(scan.paths), skipped_count=scan.skipped_count, read_count=0,
                  read_failed_count=0, empty_count=0, indexed_file_count=0, chunk_count=0)
     splitter = MarkdownTextSplitter(chunk_size=900, chunk_overlap=120)
     chunks: list[Document] = []
-    for path in paths:
+    for path in scan.paths:
         try:
             document = read_document(path)
         except (OSError, RuntimeError, UnicodeError, ValueError):
@@ -205,33 +316,97 @@ def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM2
 
 
 class TenantRetriever:
-    def __init__(self, store, tenant, mode, memory_context=()):
+    def __init__(self, store, tenant, mode, memory_context=(), *, vault_ids=frozenset(), live_scan=False):
         self.store, self.tenant, self.mode = store, tenant, mode
-        self.memory_terms = " ".join(str(term)[:160] for term in (memory_context or [])[:4])
+        self.vault_ids = vault_ids
+        self.live_scan = live_scan
+        self.memory = memory_context if isinstance(memory_context, MemoryContext) else None
+        self.rerank_reason = None
+        self.last_rerank_reason = None
+
+    def visible_sources(self, identifiers=None):
+        if not self.vault_ids or self.tenant != vault_tenant():
+            return frozenset()
+        # 显式扫描返回的读取器可重新核对整份清单。问答和调试仅复核索引内的路径。
+        current = (scan_sources().ids if self.live_scan else
+                   visible_vault_ids(self.store, self.tenant, identifiers=identifiers))
+        return self.vault_ids & current
+
+    def retrieve(self, query, *, debug=False):
+        # 两次工具调用之间可能撤销授权或删除文件。缓存命中前也必须核对本次可见范围。
+        visible = self.visible_sources()
+        result = self.store.retrieve(self.tenant, query.strip(), self.mode, RESULTS_PER_SEARCH,
+                                     vault_ids=visible, debug=debug)
+        return self.memory.weight(self.tenant, result) if self.memory else result
 
     def search(self, query):
-        # Memory only supplies bounded search terms. It never enters the instruction channel.
-        phrase = (query + " " + self.memory_terms).strip()
-        return self.store.search(self.tenant, phrase, self.mode, RESULTS_PER_SEARCH)
+        result = self.retrieve(query)
+        self.last_rerank_reason = result["rerank_reason"]
+        self.rerank_reason = self.rerank_reason or self.last_rerank_reason
+        return result["sources"]
 
 
-def persistent_index(tenant, mode, stats, memory_context=None, offline_only=False):
+def rerank_status(retriever, *, last=False):
+    reason = getattr(retriever, "last_rerank_reason" if last else "rerank_reason", None)
+    return {"rerank_degraded": bool(reason), "rerank_reason": reason}
+
+
+def memory_receipt(context):
+    return context.receipt() if isinstance(context, MemoryContext) else {}
+
+
+def debug_retrieval(question, tenant, mode, memory_context=None):
+    from telemetry import span
+    retriever = query_index(tenant, mode, {}, memory_context)
+    with span("retrieval", "knowledge.debug") as trace:
+        if not retriever:
+            return {"mode": mode, "sources": [], "keyword": [], "vector": [], "fusion": [],
+                    "reranked": [], "title_leads": [], **rerank_status(None), **memory_receipt(memory_context)}
+        result = retriever.retrieve(redact_paths(question.strip()), debug=True)
+        result["sources"] = [{**card, "citation_id": f"K{i}"} for i, card in enumerate(result["sources"], 1)]
+        trace["source_ids"] = [card["source_id"] for card in result["sources"]]
+        return {"mode": mode, **result, **memory_receipt(memory_context)}
+
+
+def query_index(tenant, mode, stats, memory_context=None, offline_only=False):
+    """从已有索引读取。首次使用也不隐式发起同步或调用向量写入。"""
     store = get_store(offline_only)
+    visible = frozenset()
     stats.update(candidate_count=0, skipped_count=0, read_count=0, read_failed_count=0,
                  empty_count=0, indexed_file_count=0, chunk_count=0)
     if tenant == vault_tenant() and not offline_only:
-        paths, stats["skipped_count"] = scan_sources()
-        stats["candidate_count"] = len(paths)
+        state = store.sync_snapshot(tenant)
+        visible = visible_vault_ids(store, tenant, snapshot=state)
+        stats.update(state["stats"], sync_status=state["status"], last_success_at=state["last_success_at"])
+    stats["indexed_file_count"], stats["chunk_count"] = store.counts(tenant, vault_ids=visible)
+    if stats["chunk_count"] > MAX_CHUNKS:
+        raise ValueError("knowledge_index_limit")
+    return TenantRetriever(store, tenant, mode, memory_context, vault_ids=visible) if stats["chunk_count"] else None
+
+
+def persistent_index(tenant, mode, stats, memory_context=None, offline_only=False, *, sync_generation=None):
+    """显式同步。失败不替换旧正文，只有完整清单能清理已移除的索引。"""
+    if tenant != vault_tenant() or offline_only:
+        return query_index(tenant, mode, stats, memory_context, offline_only)
+    store = get_store()
+    generation = sync_generation or store.begin_sync(tenant)
+    stats.update(candidate_count=0, skipped_count=0, read_count=0, read_failed_count=0,
+                 empty_count=0, indexed_file_count=0, chunk_count=0, index_failed_count=0)
+    try:
         previous = store.catalog(tenant, "vault")
-        live = set()
-        for path in paths:
+        scan = scan_catalog(previous)
+        visible = scan.ids
+        stats.update(scan_status=scan.status, skipped_count=scan.skipped_count, candidate_count=len(scan.paths))
+        splitter = MarkdownTextSplitter(chunk_size=900, chunk_overlap=120)
+        for path in scan.paths:
             ident = source_id(path)
             doc_id = "vault:" + ident
-            live.add(doc_id)
             try:
                 doc = read_document(path)
             except (OSError, RuntimeError, UnicodeError, ValueError):
                 stats["read_failed_count"] += 1
+                if stats["scan_status"] == "complete":
+                    stats["scan_status"] = "partial"
                 continue
             stats["read_count"] += 1
             body = redact_paths(doc.page_content).strip()
@@ -242,16 +417,34 @@ def persistent_index(tenant, mode, stats, memory_context=None, offline_only=Fals
             old = previous.get(doc_id)
             if old and old["input_fields"] == fields and old["provider"] == store.embedding.name:
                 continue
-            split = MarkdownTextSplitter(chunk_size=900, chunk_overlap=120).split_text(body)
-            store.put_parts(tenant, doc_id, doc.metadata["title"], body, split, origin="vault", source_id=ident,
-                            relative_path=doc.metadata["relative_path"], input_fields=fields,
-                            expected_version=old["fingerprint"] if old else None)
-        for retired in previous.keys() - live:
-            store.delete(tenant, retired, expected_version=previous[retired]["fingerprint"])
-    stats["indexed_file_count"], stats["chunk_count"] = store.counts(tenant)
-    if stats["chunk_count"] > MAX_CHUNKS:
-        raise ValueError("knowledge_index_limit")
-    return TenantRetriever(store, tenant, mode, memory_context) if stats["chunk_count"] else None
+            if tenant != vault_tenant():
+                raise SyncBusy
+            try:
+                split = splitter.split_text(body)
+                store.put_parts(tenant, doc_id, doc.metadata["title"], body, split, origin="vault", source_id=ident,
+                                relative_path=doc.metadata["relative_path"], input_fields=fields,
+                                expected_version=old["fingerprint"] if old else None,
+                                reject_conflict=True, sync_generation=generation)
+            except SyncBusy:
+                raise
+            except Exception as cause:
+                if isinstance(cause, ValueError) and cause.args == ("tenant_chunk_limit_exceeded",):
+                    stats["capacity_error"] = "TENANT_CHUNK_LIMIT_EXCEEDED"
+                stats["index_failed_count"] += 1
+                if stats["scan_status"] == "complete":
+                    stats["scan_status"] = "partial"
+        if stats["scan_status"] == "complete" and tenant == vault_tenant():
+            for doc_id, row in previous.items():
+                if row["source_id"] not in visible:
+                    store.delete(tenant, doc_id, expected_version=row["fingerprint"], sync_generation=generation)
+        stats["indexed_file_count"], stats["chunk_count"] = store.counts(tenant, vault_ids=visible)
+        if stats["chunk_count"] > MAX_CHUNKS:
+            raise ValueError("knowledge_index_limit")
+        store.finish_sync(tenant, generation, stats["scan_status"], stats, visible)
+    except Exception:
+        store.finish_sync(tenant, generation, "failed", stats)
+        raise
+    return TenantRetriever(store, tenant, mode, memory_context, vault_ids=visible, live_scan=True) if stats["chunk_count"] else None
 
 
 class KnowledgeFailure(RuntimeError):
@@ -301,7 +494,7 @@ def create_model():
         raise KnowledgeFailure("KNOWLEDGE_MODEL_UNAVAILABLE")
     # 本切片只用兼容 Chat Completions 的普通文本/工具调用，关闭 thinking；
     # 不读取 reasoning_content，不使用 Responses API 或内置外网工具。
-    return ChatOpenAI(api_key=key, base_url="https://api.deepseek.com", model="deepseek-v4-pro",
+    return ChatOpenAI(api_key=key, base_url="https://api.deepseek.com", model=ANSWER_MODEL,
                       timeout=60, max_retries=0, use_responses_api=False, stream_usage=False,
                       extra_body={"thinking": {"type": "disabled"}, "max_tokens": 1200})
 
@@ -325,9 +518,9 @@ class KnowledgeState(TypedDict):
     refused: bool
     reason_code: str | None
     next_step: str
+    citation_check: dict
 
 
-_CITATION_GROUP = re.compile(r"(?<![\[【［])\[(K[1-9][0-9]*(?:[ \t]*[,，、][ \t]*K[1-9][0-9]*)*)\](?![\]】］])")
 # After valid groups are removed, only bracketed source-like labels are reserved.
 # Ordinary technical notation such as tools=[...] and [Thought] remains available.
 _LABEL = r"[A-Za-z]+[ \t]*[-#]?[ \t]*\d+"
@@ -374,6 +567,27 @@ def _answer_with_reason(answer: str, sources: list[dict]) -> tuple[str, str | No
 def checked_answer(answer: str, sources: list[dict]) -> tuple[str, bool]:
     text, reason = _answer_with_reason(answer, sources)
     return text, reason is not None
+
+
+def verify_answer(candidate, sources, retriever, *, extractive=False):
+    answer, reason = _answer_with_reason(candidate, sources)
+    offsets = {}
+    if isinstance(retriever, TenantRetriever) and sources:
+        allowed = retriever.visible_sources({source["source_id"] for source in sources})
+        offsets = retriever.store.citation_locations(retriever.tenant, sources, vault_ids=allowed)
+    elif sources:
+        for card in sources:
+            try:
+                content = redact_paths(read_source(card["source_id"])["content"])
+            except (ValueError, OSError, RuntimeError):
+                continue
+            start = content.find(card["excerpt"])
+            if start >= 0:
+                offsets[card["citation_id"]] = start
+    report, invalid = evidence_report("" if reason else answer, sources, offsets, extractive=extractive)
+    if invalid:
+        return _INVALID_ANSWER, "INVALID_CITATIONS", report
+    return answer, reason, report
 
 
 def search_excerpts(retriever: BM25Retriever, query: str, *, prefer_note_title: bool = False) -> list[dict]:
@@ -467,17 +681,19 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
             # 每个真实搜索的结果分别进入 ToolMessage，与其 tool_call_id 一一配对。
             content = json.dumps({"untrusted_reference_data": True, "sources": cards, "remaining_searches": MAX_SEARCHES - searches}, ensure_ascii=False)
             messages.append(ToolMessage(content=content, tool_call_id=call["id"], name="search_knowledge"))
-            runs.append({"query": redact_paths(call["args"]["query"]), "search_count": searches, "sources": cards})
+            runs.append({"query": redact_paths(call["args"]["query"]), "search_count": searches,
+                         "sources": cards, **rerank_status(retriever, last=True)})
         return {"messages": state["messages"] + messages, "searches": searches,
                 "sources": sources, "search_runs": runs}
 
     def finish(state: KnowledgeState):
         last = state["messages"][-1]
         answer = last.content if isinstance(last, AIMessage) and isinstance(last.content, str) else ""
-        answer, reason = _answer_with_reason(answer, state["sources"])
+        answer, reason, report = verify_answer(answer, state["sources"], retriever)
         next_step = {"INVALID_CITATIONS": "先查看已找到的原文，或重新查询；持续失败时请检查模型生成引用的格式。",
                      "INSUFFICIENT_EVIDENCE": "换成资料中的具体关键词，或在允许目录中补充相关笔记后重新查询。"}
-        return {"answer": answer, "refused": reason is not None, "reason_code": reason, "next_step": next_step.get(reason, "")}
+        return {"answer": answer, "refused": reason is not None, "reason_code": reason,
+                "next_step": next_step.get(reason, ""), "citation_check": report}
 
     graph = StateGraph(KnowledgeState)
     graph.add_node("agent", agent)
@@ -494,7 +710,7 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
     try:
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= MAX_QUESTION_CHARS:
             raise ValueError("invalid_question")
-        if offline_only:
+        if offline_only or tenant is None:
             mode = "bm25"
         yield {"event": "step", "data": {"node": "index", "label": "正在准备已授权的资料索引"}}
         # 明确禁用外部 tracing，防止用户已有 LangSmith 环境把知识片段额外上传。
@@ -502,7 +718,7 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
             stats: dict = {}
             try:
                 retriever = (build_index(stats) if tenant is None else
-                             persistent_index(tenant, mode, stats, memory_context, offline_only))
+                             query_index(tenant, mode, stats, memory_context, offline_only))
             except ValueError as cause:
                 if str(cause) == "knowledge_index_limit":
                     raise
@@ -513,15 +729,24 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
             if retriever is None:
                 if stats["read_failed_count"]:
                     raise KnowledgeFailure("KNOWLEDGE_READ_FAILED")
+                if stats.get("scan_status") in {"partial", "unavailable"}:
+                    raise KnowledgeFailure("KNOWLEDGE_INDEX_FAILED")
+                if stats.get("scan_status") == "limit_exceeded" or stats.get("capacity_error"):
+                    raise KnowledgeFailure("KNOWLEDGE_BUDGET_EXCEEDED")
+                next_step = ("公开样本暂不可用，请稍后再试。" if offline_only else
+                             "请在工程文档中上传资料或同步笔记，再刷新状态并查询。" if tenant is not None else
+                             "请在允许目录中添加有正文的 Markdown 笔记，再刷新状态并查询。")
                 yield {"event": "final", "data": {"answer": "允许目录中没有可用于检索的正文，暂时无法回答。", "sources": [], "search_count": 0, "refused": True,
-                                                  "reason_code": "NO_READABLE_DOCUMENTS", "next_step": "请在页面列出的允许目录中添加有正文的 Markdown 笔记，再刷新状态并查询。"}}
+                                                  "mode": mode, "answer_provider": "none", "model_calls": 0, **rerank_status(None),
+                                                  "citation_check": evidence_report("", [], {})[0], **memory_receipt(memory_context),
+                                                  "reason_code": "NO_READABLE_DOCUMENTS", "next_step": next_step}}
                 return
-            if tenant is not None and (offline_only or not os.getenv("DEEPSEEK_API_KEY")):
+            if tenant is not None and answer_provider(offline_only) == "local:extractive":
                 from telemetry import span
                 with span("retrieval", "knowledge.extractive_search") as trace:
                     found = retriever.search(redact_paths(question.strip()))
                     trace["source_ids"] = [r["source_id"] for r in found]
-                cards = [{**{k: v for k, v in result.items() if k != "chunk_id"}, "citation_id": f"K{i}"}
+                cards = [{**result, "citation_id": f"K{i}"}
                          for i, result in enumerate(found, 1)]
                 with span("model", "knowledge.local_extract") as trace:
                     trace["tokens"] = 0
@@ -531,11 +756,14 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
                         quote = re.sub(r"https?://\S+", "（链接已省略）", card["excerpt"])
                         quote = quote.translate(str.maketrans({"[": "(", "]": ")", "【": "(", "［": "("}))
                         answer.append("原文摘录：" + " ".join(quote.split())[:240] + " [" + card["citation_id"] + "]")
-                    checked, reason = _answer_with_reason("\n".join(answer), cards)
-                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": cards, "search_count": 1}}
+                    checked, reason, report = verify_answer("\n".join(answer), cards, retriever, extractive=True)
+                cards = [{k: v for k, v in card.items() if k != "chunk_id"} for card in cards]
+                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": cards, "search_count": 1,
+                                                        **rerank_status(retriever)}}
                 yield {"event": "final", "data": {"answer": checked, "sources": cards, "search_count": 1, "refused": reason is not None,
                         "reason_code": reason, "next_step": "请换用资料中的关键词。" if reason else "", "answer_provider": "local:extractive",
-                        "mode": mode, "tokens": 0}}
+                        "mode": mode, "model_calls": 0, "tokens": 0, "citation_check": report, **rerank_status(retriever),
+                        **memory_receipt(memory_context)}}
                 return
             try:
                 model = create_model()
@@ -553,13 +781,17 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
                     if node == "search":
                         for run in state["search_runs"]:
                             cards = [{key: value for key, value in source.items() if key != "chunk_id"} for source in run["sources"]]
-                            yield {"event": "retrieval", "data": {"query": run["query"], "search_count": run["search_count"], "sources": cards}}
+                            yield {"event": "retrieval", "data": {**run, "sources": cards}}
                     elif node == "agent":
                         label = "模型已选择搜索词，准备检索资料" if state["messages"][-1].tool_calls else "模型已根据资料生成候选回答，正在检查引用"
                         yield {"event": "step", "data": {"node": node, "label": label}}
                     elif node == "finish":
                         cards = [{key: value for key, value in source.items() if key != "chunk_id"} for source in state["sources"]]
                         yield {"event": "final", "data": {"answer": state["answer"], "sources": cards, "search_count": state["searches"], "refused": state["refused"],
+                                                         "mode": mode, "answer_provider": getattr(model, "model_name", ANSWER_MODEL),
+                                                         "model_calls": sum(isinstance(m, AIMessage) for m in state["messages"]),
+                                                         "citation_check": state["citation_check"], **rerank_status(retriever),
+                                                         **memory_receipt(memory_context),
                                                          "reason_code": state["reason_code"], "next_step": state["next_step"]}}
     except Exception as cause:
         yield {"event": "error", "data": failure_data(cause)}

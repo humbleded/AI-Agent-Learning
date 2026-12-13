@@ -11,7 +11,7 @@ export interface LibraryMedia {
   url: string
 }
 
-const props = defineProps<{ item: LibraryMedia }>()
+const props = defineProps<{ item: LibraryMedia; canAsk: boolean }>()
 const questions: Record<string, string> = {
   'ops-gateway-topology.png': '网关监听哪个端口？P95 延迟的告警阈值是多少？',
   'checkout-slo-card.jpg': '结算服务的可用性目标是多少？回滚窗口有多长？',
@@ -67,7 +67,8 @@ onBeforeUnmount(() => {
       <span v-else role="status">正在读取预览…</span>
     </div>
     <p class="media-description">{{ item.description }}</p>
-    <RouterLink class="verify-link" :to="{ path: '/knowledge', query: { q: question } }">去知识库提问验证</RouterLink>
+    <RouterLink v-if="canAsk" class="verify-link" :to="{ path: '/knowledge', query: { q: question } }">去知识库提问验证</RouterLink>
+    <p v-else class="field-help">暂未确认该样本的可检索正文，可先查看原件与解析结果。</p>
   </article>
 </template>
 

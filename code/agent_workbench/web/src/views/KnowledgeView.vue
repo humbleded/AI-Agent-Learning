@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { apiFetch, isGuest, knowledgeInput } from '../lib/auth';
-import { publicQuestions } from '../lib/publicQuestions';
+import { blockedQuestion, publicExamples, sampleNotice } from '../lib/publicQuestions';
 import RetrievalOptions from '../components/RetrievalOptions.vue';
-import { computed, onMounted, ref, watch } from "vue";
+import RetrievalDebugger from '../components/RetrievalDebugger.vue';
+import EvidenceSummary from '../components/EvidenceSummary.vue';
+import QueryActions from '../components/QueryActions.vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
   Search,
@@ -14,73 +17,64 @@ import {
   Workflow,
 } from "@lucide/vue";
 import { consumeEvents, getJson } from "../lib/api";
+import { answerMethod, availableModes, indexNotice, runSummary } from "../lib/knowledgeDisplay";
+import type { KnowledgeIndexStats, KnowledgeResult, KnowledgeStatus } from "../lib/knowledgeSession";
+import { locateExcerpt, useSourceReader, type Source } from "../lib/knowledgeSource";
 import MarkdownText from "../components/MarkdownText.vue";
 
 defineOptions({ name: "KnowledgeView" });
-type KnowledgeStatus = {
-  available: boolean;
-  scopes: string[];
-  file_count: number;
-  stored_document_count: number;
-  skipped_count: number;
-  limits: {
-    max_searches: number;
-    results_per_search: number;
-    max_question_chars: number;
-  };
-};
-type Source = {
-  citation_id: string;
-  source_id: string;
-  title: string;
-  relative_path: string;
-  excerpt: string;
-};
-type FinalResult = {
-  answer: string;
-  sources: Source[];
-  search_count: number;
-  refused: boolean;
-};
-type SourceDetail = {
-  source_id: string;
-  title: string;
-  relative_path: string;
-  content: string;
-};
 const status = ref<KnowledgeStatus | null>(null);
+const scanNotice = ref("");
 const question = ref("");
 const route = useRoute();
 watch(() => route.path === '/knowledge' ? route.query.q : undefined, (value) => {
   if (typeof value === 'string' && value.trim()) question.value = value.trim().slice(0, 1000);
 }, { immediate: true });
 const busy = ref(false);
+const traceId = ref<string>();
+const cancelled = ref(false);
+let stream: AbortController | undefined;
+function rerun() {
+  if (busy.value) return;
+  question.value = submittedQuestion.value;
+  void ask();
+}
 const error = ref("");
-const result = ref<FinalResult | null>(null);
+const result = ref<KnowledgeResult | null>(null);
 const sources = ref<Source[]>([]);
-const steps = ref<{ label: string; query?: string }[]>([]);
+const steps = ref<{ label: string; query?: string; sources?: Source[] }[]>([]);
 const submittedQuestion = ref("");
 const sourceDialog = ref<HTMLDialogElement | null>(null);
-const sourceDetail = ref<SourceDetail | null>(null);
-const sourceError = ref("");
+const { selectedSource, sourceDetail, sourceError, clearSource, selectSource } = useSourceReader();
+const location = computed(() => selectedSource.value && sourceDetail.value
+  ? locateExcerpt(sourceDetail.value, selectedSource.value, result.value?.citation_check?.offsets[selectedSource.value.citation_id])
+  : null);
 const examples = computed(() => isGuest.value
-  ? publicQuestions
+  ? publicExamples(status.value)
   : [
     { label: '工具调用与 Agent', question: '模型发出工具调用请求后，工具由谁真正执行？为什么只会 Tool Calling 还不算多步 Agent？' },
     { label: 'LangGraph 如何恢复状态', question: 'LangGraph 第二次调用会自动接着上次的状态吗？如果要求进程重启后继续，还需要什么？' },
   ]);
+const unavailable = computed(() => isGuest.value && blockedQuestion(status.value, question.value));
 async function refreshStatus() {
   try {
     status.value = await getJson<KnowledgeStatus>("/api/knowledge/status");
+    scanNotice.value = indexNotice(status.value);
     error.value = "";
   } catch (e) {
     status.value = null;
+    scanNotice.value = "";
     error.value = (e as Error).message;
   }
 }
-onMounted(refreshStatus);
+onActivated(() => { if (!busy.value) void refreshStatus(); });
 async function ask() {
-  if (busy.value || !question.value.trim()) return;
+  if (busy.value || !question.value.trim() || unavailable.value) return;
+  closeSource();
+  stream = new AbortController();
+  const {signal} = stream;
+  cancelled.value = false;
+  traceId.value = undefined;
   busy.value = true;
   error.value = "";
   result.value = null;
@@ -89,12 +83,20 @@ async function ask() {
   submittedQuestion.value = question.value.trim();
   let terminal = false;
   try {
+    if (isGuest.value) {
+      await refreshStatus();
+      signal.throwIfAborted();
+      if (unavailable.value) return;
+    }
     const response = await apiFetch("/api/knowledge/stream", {
-      method: "POST",
+      method: "POST", signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(knowledgeInput(submittedQuestion.value)),
     });
+    traceId.value = response.headers.get("x-trace-id") ?? undefined;
     await consumeEvents(response, (event, data) => {
+      if (terminal || signal.aborted) return;
+      if (event === "index") scanNotice.value = indexNotice(data as KnowledgeIndexStats);
       if (event === "step") {
         const update = data as { label: string };
         steps.value.push({ label: update.label });
@@ -108,6 +110,7 @@ async function ask() {
         steps.value.push({
           label: `第 ${update.search_count} 次检索 · 找到 ${update.sources.length} 个片段`,
           query: update.query,
+          sources: update.sources,
         });
         for (const source of update.sources) {
           const found = sources.value.findIndex(
@@ -118,8 +121,12 @@ async function ask() {
         }
       }
       if (event === "final") {
-        result.value = data as FinalResult;
+        result.value = data as KnowledgeResult;
         sources.value = result.value.sources;
+        const selected = selectedSource.value;
+        if (selected && !sources.value.some(source =>
+          source.citation_id === selected.citation_id && source.source_id === selected.source_id))
+          closeSource();
         terminal = true;
       }
       if (event === "error") {
@@ -132,23 +139,27 @@ async function ask() {
         "连接已结束，但没有收到最终答案。已找到的片段仍可查看，请稍后重试。",
       );
   } catch (e) {
-    error.value = (e as Error).message;
+    if (signal.aborted) cancelled.value = true;
+    else error.value = (e as Error).message;
   } finally {
+    stream = undefined;
     busy.value = false;
   }
 }
-async function openSource(source: Source) {
-  sourceDetail.value = null;
-  sourceError.value = "";
-  sourceDialog.value?.showModal();
-  try {
-    sourceDetail.value = await getJson<SourceDetail>(
-      `/api/knowledge/source/${encodeURIComponent(source.source_id)}`,
-    );
-  } catch (e) {
-    sourceError.value = (e as Error).message;
-  }
+function openSource(source: Source) {
+  if (!sourceDialog.value?.open) sourceDialog.value?.showModal();
+  return selectSource(source);
 }
+function closeSource() {
+  clearSource();
+  sourceDialog.value?.close();
+}
+function onDialogClosed() {
+  // Native close is queued. A newer selection may already have reopened the dialog.
+  if (!sourceDialog.value?.open) clearSource();
+}
+onDeactivated(closeSource);
+onBeforeUnmount(() => { stream?.abort(); closeSource(); });
 </script>
 
 <template>
@@ -158,7 +169,7 @@ async function openSource(source: Source) {
       <h1>{{ isGuest ? '公开知识问答' : '让你的积累，随问随到。' }}</h1>
       <p>{{ isGuest ? '从公开工程样本中查找答案，点击引用编号即可核对原文。' : '从你写过的笔记中找到答案，让每个结论都能回到原文。' }}</p>
     </div>
-    <span class="subtle-pill"><BookOpen :size="15" /> AI-Knowledge</span>
+    <span class="subtle-pill"><BookOpen :size="15" /> {{ isGuest ? '公开资料' : '已授权资料' }}</span>
   </div>
   <div class="knowledge-status panel">
     <div>
@@ -170,17 +181,19 @@ async function openSource(source: Source) {
     </div>
     <ElButton text @click="refreshStatus" :disabled="busy">刷新范围</ElButton>
     <p v-if="isGuest">公开只读模式。访客共享 24 小时问答额度。</p>
-    <p v-else-if="status?.scopes.length">已授权目录有 {{ status.file_count }} 份候选笔记，查询时同步可读正文。</p>
+    <p v-else>问答只检索已入库资料。<RouterLink to="/documents"><u>管理文档{{ status?.scopes?.length ? '与同步笔记' : '' }}</u></RouterLink></p>
+    <p v-if="status">可用检索方式 · {{ availableModes(status) }}</p>
+    <p v-if="scanNotice" role="status">{{ scanNotice }}</p>
   </div>
   <div class="knowledge-layout">
     <div class="knowledge-main">
       <section class="panel knowledge-query">
         <div class="panel-heading">
           <h2><Sparkles :size="19" /> {{ isGuest ? '向公开资料提问' : '问问自己的知识库' }}</h2>
-          <ElTag size="small" effect="plain">Agent 检索</ElTag>
+          <ElTag size="small" effect="plain">{{ answerMethod(status?.answer_provider) }}</ElTag>
         </div>
         <label class="field-label" for="knowledge-question"
-          >你想从笔记里找到什么？</label
+          >你想从资料里找到什么？</label
         >
         <RetrievalOptions />
         <textarea
@@ -189,38 +202,46 @@ async function openSource(source: Source) {
           :disabled="busy"
           maxlength="1000"
           rows="4"
-          :placeholder="isGuest ? '例如：工单服务的默认端口是多少？' : '例如：Tool Calling 和多步 Agent 有什么区别？'"
+          :placeholder="isGuest ? '选择下方可用示例，或就已入库的公开资料提问' : '例如：Tool Calling 和多步 Agent 有什么区别？'"
         />
         <div class="knowledge-examples">
           <button
             v-for="example in examples"
             :key="example.label"
-            :disabled="busy"
+            :disabled="busy || ('disabled' in example && example.disabled)"
             @click="question = example.question"
           >
             {{ example.label }}
             <ArrowUpRight :size="13" />
           </button>
         </div>
-        <p v-if="isGuest" class="field-help knowledge-disclosure">按关键词检索公开样本，回答摘自命中的原文。</p>
-        <p v-else class="field-help knowledge-disclosure">
-          点击后，问题与命中的少量笔记片段会发送给已配置的 DeepSeek
-          生成答案。检索在服务端索引中完成，原笔记只读。
+        <p v-if="isGuest && sampleNotice(status)" class="field-help" role="status">{{ sampleNotice(status) }}</p>
+        <p class="field-help knowledge-disclosure">
+          <template v-if="status?.answer_provider === 'local:extractive'">回答直接摘自命中的原文。</template>
+          <template v-else-if="status?.answer_provider">问题和命中的少量片段将发送给 {{ status.answer_provider }} 生成回答。</template>
+          <template v-if="!isGuest">使用混合检索时，搜索词和相关片段可能发给已配置的向量与排序服务。</template>
         </p>
         <div class="knowledge-submit">
-          <span class="caption">{{ isGuest ? '仅查询公开资料' : '最多 2 次检索 · 每次最多 4 个片段' }}</span
-          ><ElButton
+          <span v-if="isGuest" class="caption">仅查询公开资料</span>
+          <span v-else-if="status?.limits?.max_searches && status.limits.results_per_search" class="caption">
+            最多 {{ status.limits.max_searches }} 次检索 · 每次最多 {{ status.limits.results_per_search }} 个片段
+          </span>
+          <ElButton
             type="primary"
             size="large"
             :loading="busy"
-            :disabled="!question.trim() || !status?.available"
+            :disabled="!question.trim() || !status?.available || unavailable"
             @click="ask"
             ><Search v-if="!busy" :size="17" />{{
-              busy ? "Agent 正在查找" : "检索并回答"
+              busy ? "正在查询" : "检索并回答"
             }}</ElButton
           >
         </div>
       </section>
+      <QueryActions v-if="submittedQuestion" :running="busy" :cancelled="cancelled"
+        :disabled="!status?.available || (isGuest && blockedQuestion(status, submittedQuestion))"
+        :trace-id="traceId" :sources="result?.sources ?? []" @stop="stream?.abort()" @rerun="rerun" />
+      <RetrievalDebugger v-if="!isGuest" :question="question" :available="!!status?.available" />
       <ElAlert
         v-if="error"
         :title="error"
@@ -230,18 +251,17 @@ async function openSource(source: Source) {
       />
       <section v-if="result" class="panel knowledge-answer" aria-live="polite">
         <span class="eyebrow">{{
-          result.refused ? "需要更多资料" : isGuest ? "基于公开原文" : "基于你的笔记"
+          result.refused ? "需要更多资料" : isGuest ? "基于公开原文" : "基于已授权资料"
         }}</span>
         <h2>{{ submittedQuestion }}</h2>
+        <p class="run-summary">{{ runSummary(result) }}</p>
+        <EvidenceSummary :result="result" />
         <MarkdownText :content="result.answer" />
         <div v-if="result.sources.length" class="knowledge-examples" aria-label="回答引用">
           <button v-for="source in result.sources" :key="source.citation_id"
             :title="`查看原文：${source.title}`" @click="openSource(source)">[{{ source.citation_id }}]</button>
         </div>
-        <p class="caption">
-          {{ result.search_count }} 次实际检索 ·
-          点击引用编号查看完整原文。
-        </p>
+        <p v-if="result.sources.length" class="caption">点击引用编号查看完整原文。</p>
       </section>
       <section v-if="sources.length" class="knowledge-sources">
         <div class="section-heading">
@@ -283,13 +303,17 @@ async function openSource(source: Source) {
       <div class="panel-heading">
         <h2><Workflow :size="18" /> 看见检索过程</h2>
       </div>
-      <p class="field-help">这里显示 Agent 实际选择的搜索词和找到的内容。</p>
+      <p class="field-help">这里显示本次查询实际使用的搜索词和命中片段数。</p>
       <ol v-if="steps.length">
         <li v-for="(step, index) in steps" :key="index">
           <span>{{ index + 1 }}</span>
           <div>
             <strong>{{ step.label }}</strong>
             <p v-if="step.query">{{ step.query }}</p>
+            <details v-if="step.sources?.length && result && !isGuest">
+              <summary>{{ result.model_calls ? '本轮送入回答模型的片段' : '本轮原文摘录依据' }}</summary>
+              <p v-for="source in step.sources" :key="source.citation_id">[{{ source.citation_id }}] {{ source.excerpt }}</p>
+            </details>
           </div>
         </li>
       </ol>
@@ -303,22 +327,26 @@ async function openSource(source: Source) {
   <dialog
     ref="sourceDialog"
     class="knowledge-dialog"
-    @click="
-      (event) => {
-        if (event.target === sourceDialog) sourceDialog?.close();
-      }
-    "
+    aria-labelledby="source-title"
+    @click.self="closeSource"
+    @cancel.prevent="closeSource"
+    @close="onDialogClosed"
   >
     <header>
       <div>
         <span class="eyebrow">READ ORIGINAL</span>
-        <h2>{{ sourceDetail?.title ?? "查看原文" }}</h2>
+        <h2 id="source-title">{{ sourceDetail?.title ?? selectedSource?.title ?? "查看原文" }}</h2>
       </div>
-      <button @click="sourceDialog?.close()" aria-label="关闭原文">
+      <button @click="closeSource" aria-label="关闭原文">
         <X :size="21" />
       </button>
     </header>
     <p class="knowledge-path">{{ sourceDetail?.relative_path }}</p>
+    <div v-if="sourceDetail && location" class="located">
+      <strong>已定位至第 {{ location.line }} 行</strong>
+      <p><mark>{{ location.excerpt }}</mark></p>
+    </div>
+    <p v-else-if="sourceDetail" role="alert">当前原文与引用位置不一致，请重新检索核对。</p>
     <ElAlert
       v-if="sourceError"
       :title="sourceError"
@@ -426,6 +454,12 @@ async function openSource(source: Source) {
   line-height: 1.5;
   margin: 13px 0 20px;
 }
+.run-summary {
+  font-size: 13px;
+  line-height: 1.8;
+  margin: 0 0 16px;
+  color: var(--el-text-color-regular, #495d55);
+}
 .knowledge-answer-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -520,6 +554,8 @@ async function openSource(source: Source) {
   opacity: 0.65;
   overflow-wrap: anywhere;
 }
+.knowledge-process summary { cursor: pointer; color: var(--el-color-primary); margin-top: 6px; }
+.knowledge-process details[open] { max-height: 320px; overflow-y: auto; }
 .knowledge-process-empty {
   display: grid;
   justify-items: center;
@@ -570,6 +606,8 @@ async function openSource(source: Source) {
   font-size: 13px;
   line-height: 1.9;
 }
+.located { font-size: 13px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.located mark { background: var(--el-color-primary-light-9); color: inherit; }
 @media (max-width: 1200px) {
   .knowledge-layout {
     grid-template-columns: minmax(0, 1fr);

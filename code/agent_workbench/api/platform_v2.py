@@ -30,7 +30,8 @@ def install_platform(app):
     previous = app.router.lifespan_context
     @asynccontextmanager
     async def lifespan(application):
-        async with previous(application) as state, platform_jobs.worker_lifespan(application):
+        async with (previous(application) as state, platform_jobs.worker_lifespan(application),
+                    studio_tasks.recovery_lifespan()):
             yield state
     app.router.lifespan_context = lifespan
 
