@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from functools import partial
 import logging
+import os
 import threading
 import time
 from typing import Annotated
@@ -186,9 +187,14 @@ def _run_safely(action):
 
 
 def _purge_finished():
+    # An upgrade can expose old terminal rows to the periodic cleaner for the first
+    # time. Use a fixed deadline so a restart cannot extend their grace period.
+    now = int(time.time())
+    legacy_until = int(os.getenv("WORKBENCH_LEGACY_IMPORT_PURGE_AFTER", "0"))
     with database() as conn:
-        conn.execute("DELETE FROM imports WHERE status IN ('succeeded','failed') AND updated_at<?",
-                     (int(time.time()) - RETENTION_SECONDS,))
+        conn.execute("""DELETE FROM imports WHERE status IN ('succeeded','failed') AND updated_at<?
+                        AND (? >= ? OR EXISTS (SELECT 1 FROM import_runs WHERE job_id=imports.id))""",
+                     (now - RETENTION_SECONDS, now, legacy_until))
 
 
 @asynccontextmanager

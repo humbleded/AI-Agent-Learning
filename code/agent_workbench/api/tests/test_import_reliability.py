@@ -55,6 +55,24 @@ def test_simultaneous_idempotency_replays_and_conflicts(monkeypatch):
         assert conn.execute("SELECT count(*) FROM import_runs").fetchone()[0] == 0
 
 
+def test_legacy_purge_grace_is_fixed_and_does_not_extend_new_jobs(monkeypatch):
+    now = 2 * jobs.RETENTION_SECONDS
+    monkeypatch.setenv("WORKBENCH_LEGACY_IMPORT_PURGE_AFTER", str(now + 60))
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now))
+    with database() as conn:
+        conn.executemany("""INSERT INTO imports(id,tenant,owner,title,content,status,progress,updated_at)
+                            VALUES (?,'test','member','title','body',?,100,1)""",
+                         [("legacy", "succeeded"), ("current", "failed"), ("pending", "queued")])
+        conn.execute("INSERT INTO import_runs(job_id) VALUES ('current')")
+    jobs._purge_finished()
+    with database() as conn:
+        assert {row[0] for row in conn.execute("SELECT id FROM imports")} == {"legacy", "pending"}
+    now += 60
+    jobs._purge_finished()
+    with database() as conn:
+        assert [row[0] for row in conn.execute("SELECT id FROM imports")] == ["pending"]
+
+
 def test_retry_backoff_owner_boundaries_and_manual_recovery(monkeypatch, tmp_path, regression_account):
     now = 5000
     monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now))
