@@ -112,6 +112,20 @@ def test_upload_version_is_checked_again_at_write_time(store, monkeypatch):
     assert store.read_source(TEAM, source)["content"] == "newer"
 
 
+def test_legacy_replay_cannot_recreate_a_file_deleted_after_catalog_read(store, monkeypatch):
+    file = ("manual.md", "existing_marker", "text/plain")
+    upload(file)
+    original = rag_v2.RagStore.put_parts
+
+    def delete_before_write(self, tenant, doc_id, *args, **kwargs):
+        assert self.delete(tenant, doc_id)
+        return original(self, tenant, doc_id, *args, **kwargs)
+
+    monkeypatch.setattr(rag_v2.RagStore, "put_parts", delete_before_write)
+    assert upload(file, status=409)["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    assert store.counts(TEAM) == (0, 0)
+
+
 def test_envelope_and_content_limits(store, monkeypatch):
     monkeypatch.setattr(rag_documents, "MAX_FILE_BYTES", 32)
     monkeypatch.setattr(rag_documents, "MAX_BATCH_BYTES", 64)

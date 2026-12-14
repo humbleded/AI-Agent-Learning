@@ -96,8 +96,11 @@ def _save_files(tenant, files, versions=()):
             # Legacy uploads can only create a new entry or replay identical input.
             if version and (not old or old["fingerprint"] != version):
                 raise rag.DocumentChanged
-            if not version and old and old["input_fields"].get("content_hash") != fields["content_hash"]:
-                raise rag.DocumentChanged
+            if not version and old:
+                if old["relative_path"] != name or old["input_fields"].get("content_hash") != fields["content_hash"]:
+                    raise rag.DocumentChanged
+                # An identical legacy replay must not switch to INSERT if the row disappears.
+                version = old["fingerprint"]
             parts = rag.split_text(body)
             source = store.put_parts(tenant, doc_id, path.stem, body, parts, origin="file", relative_path=name,
                                      input_fields=fields, expected_version=version or None,
