@@ -30,9 +30,11 @@ def store(owner_client, monkeypatch, tmp_path):
     return rag_v2.get_store()
 
 
-def upload(*files):
-    response = client.post(DOCS, files=[("files", (name, body, mime)) for name, body, mime in files])
-    assert response.status_code == 200
+def upload(*files, versions=(), status=200):
+    parts = [("files", file) for file in files]
+    parts.extend(("versions", (None, version)) for version in versions)
+    response = client.post(DOCS, files=parts)
+    assert response.status_code == status
     return response.json()
 
 
@@ -66,12 +68,48 @@ def test_real_files_isolate_invalid_and_preserve_replaced_version(store):
     assert len(result["items"]) == 1 and len(result["file_errors"]) == 3
     assert result["file_errors"][0]["previous_retained"]
     assert store.search(TEAM, "release_marker") and store.search(TEAM, "next_marker")
-    changed = upload(("手册.md", "updated_only", "text/plain"))["items"][0]
+    changed = upload(("手册.md", "updated_only", "text/plain"), versions=[doc["version"]])["items"][0]
     assert changed["source_id"] == doc["source_id"] and not store.search(TEAM, "release_marker")
     url = DOCS + "/" + doc["source_id"]
     assert client.delete(url, params={"version": doc["version"]}).status_code == 409
     assert client.post(url + "/reindex", params={"version": doc["version"]}).status_code == 409
     assert store.search(TEAM, "updated_only")
+
+
+def test_old_page_cannot_replace_newer_upload_or_recreate_deleted_file(store):
+    initial = ("manual.md", "original_marker", "text/plain")
+    newer = ("manual.md", "newer_marker", "text/plain")
+    source = upload(initial)["items"][0]["source_id"]
+    version = client.get(DOCS).json()["items"][0]["version"]
+    assert upload(initial)["items"][0]["source_id"] == source  # Legacy replay is harmless.
+    assert upload(newer, status=409)["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    assert upload(newer, versions=[version])["items"][0]["source_id"] == source
+    stale = ("MANUAL.md", "stale_marker", "text/plain")
+    result = upload(stale, versions=[version], status=409)
+    assert not result["items"] and result["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    result = upload(("other.md", "another_marker", "text/plain"), stale, versions=["", version])
+    assert [item["file_name"] for item in result["items"]] == ["other.md"]
+    assert result["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    assert store.read_source(TEAM, source)["content"] == "newer_marker"
+    latest = next(row for row in client.get(DOCS).json()["items"] if row["source_id"] == source)
+    assert client.delete(DOCS + "/" + source, params={"version": latest["version"]}).status_code == 200
+    assert upload(stale, versions=[latest["version"]], status=409)["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    assert store.counts(TEAM) == (1, 1)
+
+
+def test_upload_version_is_checked_again_at_write_time(store, monkeypatch):
+    source = upload(("manual.md", "original", "text/plain"))["items"][0]["source_id"]
+    version = client.get(DOCS).json()["items"][0]["version"]
+    original = rag_v2.RagStore.put_parts
+
+    def competing_write(self, tenant, doc_id, title, body, parts, **kwargs):
+        original(self, tenant, doc_id, title, "newer", ["newer"], **kwargs)
+        return original(self, tenant, doc_id, title, body, parts, **kwargs)
+
+    monkeypatch.setattr(rag_v2.RagStore, "put_parts", competing_write)
+    result = upload(("manual.md", "stale", "text/plain"), versions=[version], status=409)
+    assert result["file_errors"][0]["code"] == "DOCUMENT_CHANGED"
+    assert store.read_source(TEAM, source)["content"] == "newer"
 
 
 def test_envelope_and_content_limits(store, monkeypatch):
@@ -81,6 +119,10 @@ def test_envelope_and_content_limits(store, monkeypatch):
     assert result["file_errors"][0]["code"] == "FILE_LIMIT" and len(result["items"]) == 1
     assert client.post(DOCS, files={"files": ("big.pdf", b"x" * 65)}).status_code == 413
     assert client.post(DOCS, files={"other": ("file.txt", b"x")}).status_code == 422
+    valid = ("valid.txt", "ok", "text/plain")
+    upload(valid, versions=["bad-version"], status=422)
+    upload(valid, versions=["", ""], status=422)
+    upload(valid, ("second.md", "ok", "text/plain"), versions=[""], status=422)
     assert client.post(DOCS, json={"files": []}).status_code == 415
     assert client.post(DOCS, files=[("files", (str(i) + ".txt", b"a")) for i in range(9)]).status_code == 422
     assert store.counts(TEAM) == (1, 1)
@@ -88,6 +130,7 @@ def test_envelope_and_content_limits(store, monkeypatch):
 
 def test_embedding_failure_isolated_reindex_work_is_real_and_delete_invalidates_search(store, monkeypatch):
     doc = upload(("manual.txt", "old_marker", "text/plain"))["items"][0]
+    version = client.get(DOCS).json()["items"][0]["version"]
     url = DOCS + "/" + doc["source_id"]
     original = rag_providers.FeatureHash.embed
     calls = []
@@ -99,7 +142,8 @@ def test_embedding_failure_isolated_reindex_work_is_real_and_delete_invalidates_
         return original(provider, parts)
 
     monkeypatch.setattr(rag_providers.FeatureHash, "embed", record)
-    result = upload(("manual.txt", "failed_marker", "text/plain"), ("second.md", "healthy", "text/plain"))
+    result = upload(("manual.txt", "failed_marker", "text/plain"), ("second.md", "healthy", "text/plain"),
+                    versions=[version, ""])
     assert len(result["items"]) == 1 and result["file_errors"][0]["code"] == "INDEX_FAILED"
     assert "private_provider_error" not in str(result)
     assert store.search(TEAM, "old_marker", "bm25") and store.search(TEAM, "healthy", "bm25")

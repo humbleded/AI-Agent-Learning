@@ -4,8 +4,9 @@ import { Files, RefreshCw, Upload } from "@lucide/vue";
 import { sizeLabel, syncLabels, useDocumentCatalog, type CatalogDocument } from "../lib/documentCatalog";
 
 const props = defineProps<{ importingSamples: boolean }>();
-const { catalog, batch, syncStatus, busy, notice, actionError, refreshError, refresh, upload, update, sync, dispose } = useDocumentCatalog();
+const { catalog, batch, syncStatus, busy, notice, actionError, refreshError, refresh, uploadVersions, upload, update, sync, dispose } = useDocumentCatalog();
 const selected = ref<File[]>([]);
+let versions: string[] = [];
 const picker = ref<HTMLInputElement>();
 const keyword = ref("");
 const page = ref(1);
@@ -26,8 +27,14 @@ watch(() => props.importingSamples, importing => { if (!importing) void refresh(
 onMounted(() => refresh());
 onBeforeUnmount(dispose);
 
+function selectFiles() {
+  selected.value = Array.from(picker.value?.files ?? []);
+  // A sync or manual refresh after selection must not authorize a newer replacement.
+  versions = uploadVersions(selected.value);
+}
+
 async function submit() {
-  await upload(selected.value);
+  await upload(selected.value, versions);
   if (batch.value && picker.value) {
     picker.value.value = "";
     selected.value = [];
@@ -52,11 +59,11 @@ function remove(row: CatalogDocument) {
         <label for="doc-picker">上传到当前租户</label>
         <p>MD、TXT 请用 UTF-8 编码。PDF 最多 200 页，需含可复制文本。单份文件最多 4 MiB，提取正文最多 1 MiB，每批最多 8 份、共 8 MiB。</p>
         <input ref="picker" id="doc-picker" type="file" multiple accept=".md,.txt,.pdf" :disabled="busy"
-               @change="selected = Array.from(picker?.files ?? [])" />
+               @change="selectFiles" />
         <ElButton type="primary" native-type="submit" :disabled="busy || !selected.length">
           <Upload :size="15" />{{ selected.length ? '上传 ' + selected.length + ' 份文件' : '上传文件' }}
         </ElButton>
-        <p>成功后同名上传文件会更新。仅保存提取的正文和索引，生成向量时可能将正文发送给已配置的服务。</p>
+        <p>同名上传会更新选取文件时的版本。若版本已变化，请核对目录后重新选择文件。仅保存提取的正文和索引，生成向量时可能将正文发送给已配置的服务。</p>
       </form>
       <div v-if="syncStatus && syncStatus.status !== 'disabled'" class="sync">
         <strong>笔记目录同步</strong>

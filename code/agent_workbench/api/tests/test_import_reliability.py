@@ -160,6 +160,136 @@ def test_worker_reclaims_after_last_commit_without_reindexing(monkeypatch):
     assert done["status"] == "succeeded" and done["source_id"] and done["attempts"] == jobs.MAX_ATTEMPTS
 
 
+def _unacknowledged_import(monkeypatch, headers=None):
+    with monkeypatch.context() as fault:
+        fault.setattr(jobs, "_finish", Mock(side_effect=RuntimeError("lost acknowledgement")))
+        job = client.post(IMPORTS, json=DOCUMENT, headers=headers).json()["id"]
+    assert client.get(f"{IMPORTS}/{job}").json()["status"] == "running"
+    source = rag_v2.digest("demo-team", "import:" + job)[:24]
+    assert rag_v2.get_store().read_source("demo-team", source)["content"] == DOCUMENT["content"]
+    return job, "/api/rag/documents/" + source
+
+
+def test_delete_before_ack_prevents_reclaim_and_allows_fresh_paste(monkeypatch):
+    job, path = _unacknowledged_import(monkeypatch)
+    assert client.delete(path).status_code == 200
+    with database() as conn:
+        conn.execute("UPDATE imports SET updated_at=1")
+    jobs.drain()
+    assert rag_v2.get_store().counts("demo-team") == (0, 0)
+    done = client.get(f"{IMPORTS}/{job}").json()
+    assert done["status"] == "succeeded" and done["source_id"] == path.split("/")[-1]
+    assert not done["retryable"] and done["attempts"] == 1
+    assert client.post(f"{IMPORTS}/{job}/retry").status_code == 409
+    fresh = client.post(IMPORTS, json=DOCUMENT).json()["id"]
+    assert fresh != job and client.post(IMPORTS, json=DOCUMENT).json()["id"] == fresh
+    assert rag_v2.get_store().counts("demo-team") == (1, 1)
+
+
+@pytest.mark.parametrize("state", ["queued", "failed", "retry_in_flight"])
+def test_delete_fences_retries_after_commit_and_failed_reconciliation(monkeypatch, state):
+    headers = {"Idempotency-Key": "replay-after-delete"}
+    index = jobs.index_text
+
+    def lose_result(*args):
+        index(*args)
+        raise RuntimeError("response lost")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(jobs, "index_text", lose_result)
+        fault.setattr(jobs, "_committed_source", Mock(side_effect=RuntimeError("read unavailable")))
+        if state != "queued":
+            fault.setattr(jobs, "MAX_ATTEMPTS", 1)
+        job = client.post(IMPORTS, json=DOCUMENT, headers=headers).json()["id"]
+    url = f"{IMPORTS}/{job}"
+    source = rag_v2.digest("demo-team", "import:" + job)[:24]
+    status = client.get(url).json()
+    assert status["status"] == ("queued" if state == "queued" else "failed")
+    assert status["error_code"] == "INDEX_FAILED"
+    path = "/api/rag/documents/" + source
+    if state == "retry_in_flight":
+        started, release = threading.Event(), threading.Event()
+
+        def slow_index(*args):
+            started.set()
+            assert release.wait(10)
+            return index(*args)
+
+        monkeypatch.setattr(jobs, "index_text", slow_index)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            late = pool.submit(client.post, url + "/retry")
+            try:
+                assert started.wait(10)
+                assert client.delete(path).status_code == 200
+            finally:
+                release.set()
+            assert late.result().status_code == 202
+    else:
+        assert client.delete(path).status_code == 200
+    done = client.get(url).json()
+    assert done["status"] == "succeeded" and done["source_id"] == source
+    assert done["next_retry_at"] is None and done["error_code"] is None
+    assert client.post(url + "/retry").status_code == 409
+    assert client.post(IMPORTS, json=DOCUMENT, headers=headers).json() == done
+    assert rag_v2.get_store().counts("demo-team") == (0, 0)
+
+
+def test_delete_legacy_import_needs_no_run_record_or_retained_body(monkeypatch):
+    job, path = _unacknowledged_import(monkeypatch)
+    with database() as conn:
+        conn.execute("DELETE FROM import_runs")
+        conn.execute("UPDATE imports SET content=''")
+    assert client.delete(path).status_code == 200
+    with database() as conn:
+        row = conn.execute("SELECT status,lease,content FROM imports WHERE id=?", (job,)).fetchone()
+        assert tuple(row) == ("succeeded", None, "")
+        assert conn.execute("SELECT count(*) FROM import_runs").fetchone()[0] == 0
+
+
+def test_delete_scope_and_failed_queue_commit_preserve_original(monkeypatch, tmp_path, regression_account):
+    job, path = _unacknowledged_import(monkeypatch)
+    store = rag_v2.get_store()
+    assert client.delete(path, params={"version": "stale"}).status_code == 409
+    # Another tenant can have a document with the same internal ID.
+    other = store.put_text("other-team", "import:" + job, **DOCUMENT)
+    assert client.delete("/api/rag/documents/" + other).status_code == 404
+    # Delete that other tenant's row through an authorized catalog request.
+    # A queue update by job ID alone would incorrectly settle the first tenant.
+    password, account = regression_account
+    outsider = {**account, "username": "outsider", "tenant": "other-team"}
+    (tmp_path / "accounts.json").write_text(json.dumps([account, outsider]), encoding="utf8")
+    token = client.post("/api/auth/login", json={"username": "outsider", "password": password}).json()
+    headers = {"Authorization": "Bearer " + token["access_token"]}
+    assert client.delete("/api/rag/documents/" + other, headers=headers).status_code == 200
+    assert client.get(f"{IMPORTS}/{job}").json()["status"] == "running"
+    with database() as conn:
+        conn.execute("""CREATE TRIGGER reject_ack BEFORE UPDATE ON imports
+                        BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END""")
+    assert client.delete(path).status_code == 503
+    assert store.counts("demo-team") == (1, 1)
+    with database() as conn:
+        conn.execute("DROP TRIGGER reject_ack")
+    assert client.delete(path).status_code == 200
+    assert store.counts("demo-team") == (0, 0)
+
+
+def test_lost_delete_response_cannot_reopen_job(monkeypatch):
+    job, path = _unacknowledged_import(monkeypatch)
+    delete = rag_v2.RagStore.delete
+
+    def lose_response(*args, **kwargs):
+        assert delete(*args, **kwargs)
+        raise RuntimeError("interrupted after commit")
+
+    monkeypatch.setattr(rag_v2.RagStore, "delete", lose_response)
+    assert client.delete(path).status_code == 503
+    with database() as conn:
+        conn.execute("UPDATE imports SET updated_at=1")
+    assert not jobs._work_one()
+    assert client.get(f"{IMPORTS}/{job}").json()["status"] == "succeeded"
+    assert rag_v2.get_store().counts("demo-team") == (0, 0)
+
+
 def test_reclaimed_worker_cannot_commit_a_late_embedding(monkeypatch):
     with monkeypatch.context() as pause:
         pause.setattr(jobs, "drain", lambda: None)

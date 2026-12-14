@@ -1,11 +1,13 @@
 """Use temporary directories and real SQLite indexes, never the configured notebook mount."""
 import importlib.util
 from pathlib import Path
+import sys
 from unittest.mock import Mock
 
 from langchain_core.messages import AIMessage
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rag_v2
 
 
@@ -102,6 +104,105 @@ def test_explicit_deletion_stops_warm_retrieval_before_trusted_cleanup(indexed):
     stats = {}
     assert core.persistent_index("alpha", "bm25", stats) is None
     assert stats["scan_status"] == "complete"
+    assert retrieval.store.counts("alpha") == (0, 0)
+
+
+@pytest.mark.parametrize("blank", ["", " \t\r\n\u3000", "\ufeff\n "])
+def test_sync_cleared_note_revokes_cached_results_and_original(indexed, monkeypatch, blank):
+    note, retrieval = indexed
+    ident = core.source_id(note)
+    query = core.query_index("alpha", "bm25", {})
+    assert query.search("knowledge_marker")[0]["source_id"] == ident
+    note.write_text(blank, encoding="utf-8")
+    # Even if a cache invalidation cannot be delivered, old readers must stop returning the text.
+    monkeypatch.setattr(rag_v2.platform_cache, "invalidate", Mock(side_effect=ConnectionError))
+    stats = {}
+    assert core.persistent_index("alpha", "hybrid", stats) is None
+    assert stats["scan_status"] == "complete" and stats["empty_count"] == stats["read_count"] == 1
+    assert stats["indexed_file_count"] == stats["chunk_count"] == 0
+    assert retrieval.store.sync_snapshot("alpha")["manifest"] == []
+    assert retrieval.store.counts("alpha") == (0, 0)
+    assert retrieval.search("knowledge_marker") == query.search("knowledge_marker") == []
+    assert core.query_index("alpha", "bm25", {}) is None
+    with pytest.raises(ValueError, match="source_not_found"):
+        core.read_source(ident, tenant="alpha")
+    note.write_text("replacement_marker", encoding="utf-8")
+    assert core.persistent_index("alpha", "bm25", {}).search("replacement_marker")[0]["source_id"] == ident
+    assert core.read_source(ident, tenant="alpha")["content"] == "replacement_marker"
+
+
+def test_partial_sync_clears_only_confirmed_blank_and_retains_unreadable_or_missing(indexed):
+    note, retrieval = indexed
+    corrupt = note.with_name("bad.md")
+    missing = note.with_name("missing.md")
+    corrupt.write_text("good_copy", encoding="utf-8")
+    missing.write_text("keep_copy", encoding="utf-8")
+    core.persistent_index("alpha", "bm25", {})
+    previous = retrieval.store.catalog("alpha", "vault")
+    note.write_text("\n", encoding="utf-8")
+    corrupt.write_bytes(b"\xff")
+    missing.unlink()
+    stats = {}
+    current = core.persistent_index("alpha", "bm25", stats)
+    assert stats["scan_status"] == "partial" and stats["read_failed_count"] == stats["empty_count"] == 1
+    assert stats["indexed_file_count"] == 1
+    assert current.search("knowledge_marker") == retrieval.search("knowledge_marker") == []
+    assert core.read_source(core.source_id(corrupt), tenant="alpha")["content"] == "good_copy"
+    assert retrieval.store.sync_snapshot("alpha")["manifest"] == [core.source_id(corrupt)]
+    previous.pop("vault:" + core.source_id(note))
+    assert retrieval.store.catalog("alpha", "vault") == previous
+
+
+def test_blank_cleanup_cannot_delete_concurrent_replacement(indexed, monkeypatch):
+    note, retrieval = indexed
+    ident = core.source_id(note)
+    store = retrieval.store
+    read = core.read_document
+
+    def replace_after_catalog(path):
+        doc = read(path)
+        store.put_parts("alpha", "vault:" + ident, "concept", "replacement", ["replacement"],
+                        origin="vault", source_id=ident, relative_path=doc.metadata["relative_path"])
+        return doc
+
+    monkeypatch.setattr(core, "read_document", replace_after_catalog)
+    note.write_text("", encoding="utf-8")
+    stats = {}
+    core.persistent_index("alpha", "bm25", stats)
+    assert stats["scan_status"] == "partial" and stats["index_failed_count"] == 1
+    assert store.read_source("alpha", ident, vault_ids={ident})["content"] == "replacement"
+    assert ident not in store.sync_snapshot("alpha")["manifest"]
+
+
+def test_expired_sync_cannot_clear_note(indexed):
+    note, retrieval = indexed
+    store = retrieval.store
+    generation = store.begin_sync("alpha")
+    store.finish_sync("alpha", generation, "failed", {})
+    note.write_text("", encoding="utf-8")
+    with pytest.raises(rag_v2.SyncBusy):
+        core.persistent_index("alpha", "bm25", {}, sync_generation=generation)
+    assert store.counts("alpha") == (1, 1)
+
+
+def test_failed_blank_cleanup_cannot_reauthorize_stale_text_on_read_failure(indexed, monkeypatch):
+    note, retrieval = indexed
+    ident = core.source_id(note)
+    query = core.query_index("alpha", "bm25", {})
+    note.write_text("  ", encoding="utf-8")
+    with monkeypatch.context() as fault:
+        fault.setattr(rag_v2.RagStore, "delete", Mock(side_effect=RuntimeError))
+        stats = {}
+        assert core.persistent_index("alpha", "bm25", stats) is None
+        assert stats["scan_status"] == "partial" and stats["index_failed_count"] == 1
+    assert retrieval.store.counts("alpha") == (1, 1)
+    assert retrieval.search("knowledge_marker") == query.search("knowledge_marker") == []
+    note.write_bytes(b"\xff")
+    assert core.persistent_index("alpha", "bm25", {}) is None
+    with pytest.raises(ValueError, match="source_not_found"):
+        core.read_source(ident, tenant="alpha")
+    note.write_text("", encoding="utf-8")
+    assert core.persistent_index("alpha", "bm25", {}) is None
     assert retrieval.store.counts("alpha") == (0, 0)
 
 

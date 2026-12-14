@@ -6,6 +6,7 @@ from threading import BoundedSemaphore
 from unicodedata import normalize
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi.responses import JSONResponse
 from python_multipart.exceptions import MultipartParseError
 import sqlalchemy as sa
 from starlette.concurrency import run_in_threadpool
@@ -13,6 +14,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from platform_auth import principal
+from platform_jobs import acknowledge_before_delete
 import rag_sources
 import rag_v2 as rag
 
@@ -71,11 +73,11 @@ def _extract(file, kind):
                   "file_type": kind, "processing_version": "upload-text-v1"}
 
 
-def _save_files(tenant, files):
+def _save_files(tenant, files, versions=()):
     store = rag.get_store()
     previous = store.catalog(tenant, "file")
     items, errors, seen = [], [], set()
-    for file in files:
+    for file, version in zip(files, versions or [None] * len(files), strict=True):
         name = normalize("NFC", file.filename or "")
         old = None
         try:
@@ -90,9 +92,15 @@ def _save_files(tenant, files):
             old = previous.get(doc_id)
             path = PurePosixPath(name)
             body, fields = _extract(file, path.suffix[1:].lower())
+            # A fresh catalog read can reject a conflict early, never authorize an overwrite.
+            # Legacy uploads can only create a new entry or replay identical input.
+            if version and (not old or old["fingerprint"] != version):
+                raise rag.DocumentChanged
+            if not version and old and old["input_fields"].get("content_hash") != fields["content_hash"]:
+                raise rag.DocumentChanged
             parts = rag.split_text(body)
             source = store.put_parts(tenant, doc_id, path.stem, body, parts, origin="file", relative_path=name,
-                                     input_fields=fields, expected_version=old["fingerprint"] if old else None,
+                                     input_fields=fields, expected_version=version or None,
                                      reject_conflict=True)
             items.append({"file_name": name, "source_id": source, "chunk_count": len(parts)})
             continue
@@ -123,7 +131,8 @@ async def _upload(request: Request):
                 yield block
 
         try:
-            form = await MultiPartParser(request.headers, bounded_body(), max_files=MAX_FILES, max_fields=0).parse()
+            form = await MultiPartParser(request.headers, bounded_body(), max_files=MAX_FILES,
+                                         max_fields=MAX_FILES, max_part_size=64).parse()
         except MultiPartException as exc:
             if exc.message == "body too large":
                 raise HTTPException(413, "每批文件总大小不能超过 8 MiB。") from None
@@ -132,14 +141,21 @@ async def _upload(request: Request):
             raise HTTPException(422, "上传数据格式错误。") from None
         try:
             files = form.getlist("files")
-            if not files or len(files) != len(form.multi_items()) or any(not isinstance(f, UploadFile) for f in files):
+            versions = form.getlist("versions")
+            if not files or set(form) - {"files", "versions"} or any(not isinstance(f, UploadFile) for f in files):
                 raise HTTPException(422, "请使用 files 字段上传文件。")
+            if versions and (len(versions) != len(files) or any(
+                    not isinstance(v, str) or v and not re.fullmatch(r"[0-9a-f]{64}", v) for v in versions)):
+                raise HTTPException(422, "versions 须按 files 顺序逐个提交目录版本，新文件留空。")
             if sum(f.size for f in files) > MAX_BATCH_BYTES:
                 raise HTTPException(413, "每批文件总大小不能超过 8 MiB。")
             try:
-                return await run_in_threadpool(_save_files, principal(request).tenant, files)
+                result = await run_in_threadpool(_save_files, principal(request).tenant, files, versions)
             except Exception:
                 raise HTTPException(503, "文档目录暂不可用，请稍后重试。") from None
+            if not result["items"] and all(e["code"] == "DOCUMENT_CHANGED" for e in result["file_errors"]):
+                return JSONResponse({**result, "detail": _errors["DOCUMENT_CHANGED"]}, status_code=409)
+            return result
         finally:
             await form.close()
     finally:
@@ -217,6 +233,7 @@ def router_for(knowledge_core):
             row = _document(store, tenant, source_id, knowledge_core().visible_vault_ids(store, tenant), version)
             if row.origin == "media":
                 raise HTTPException(409, "媒体索引由媒体库维护。")
+            acknowledge_before_delete(tenant, row)
             if not store.delete(tenant, row.document_id, expected_version=row.fingerprint):
                 raise HTTPException(409, _errors["DOCUMENT_CHANGED"])
             return {"deleted": True, "source_id": source_id}

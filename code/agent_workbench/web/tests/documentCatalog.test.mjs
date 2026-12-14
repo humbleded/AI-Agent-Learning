@@ -31,6 +31,7 @@ test('file uploads preserve multipart fields, individual failures and refreshed 
     if (!options.method) return Response.json({ items: [row] })
     assert.equal(options.method, 'POST')
     assert.deepEqual(options.body.getAll('files').map(f => f.name), ['a.md', 'b.pdf'])
+    assert.deepEqual(options.body.getAll('versions'), ['', ''])
     assert.equal(options.headers.has('content-type'), false)
     return Response.json({ items: [{ file_name: 'a.md', chunk_count: 1 }],
       file_errors: [{ file_name: 'b.pdf', previous_retained: true, code: 'PARSE_FAILED' }] })
@@ -43,6 +44,34 @@ test('file uploads preserve multipart fields, individual failures and refreshed 
   assert.equal(sizeLabel(1024 ** 2), '1.0 MiB')
   await view.upload(Array(9).fill(new File(['note'], 'a.md')))
   assert.match(view.actionError.value, /最多 8 份/)
+})
+
+test('uploads keep the version at file selection across a catalog refresh and show conflicts without retrying', async t => {
+  const sent = []
+  let version = 'a'.repeat(64)
+  const view = fixture(t, async (path, options) => {
+    if (path === sync) return Response.json(state)
+    assert.equal(path, docs)
+    if (!options.method) return Response.json({ items: [
+      { ...row, origin: 'file', relative_path: 'Café.md', version },
+      { ...row, origin: 'vault', relative_path: 'other.md', version },
+    ] })
+    sent.push(options.body.getAll('versions'))
+    return Response.json({ items: [], file_errors: [
+      { file_name: 'CAFÉ.md', code: 'DOCUMENT_CHANGED', previous_retained: false, message: '文档已更新' },
+    ] }, { status: 409 })
+  })
+  await view.refresh()
+  const files = [new File(['edit'], 'CAFE\u0301.md')]
+  const versions = view.uploadVersions(files)
+  assert.deepEqual(view.uploadVersions([...files, new File(['new'], 'other.md')]), [version, ''])
+  version = 'b'.repeat(64)
+  await view.refresh()
+  await view.upload(files, versions)
+  assert.deepEqual(sent, [['a'.repeat(64)]])
+  assert.equal(view.batch.value.file_errors[0].code, 'DOCUMENT_CHANGED')
+  assert.equal(view.catalog.value.items[0].version, version)
+  assert.deepEqual(view.uploadVersions(files), [version])
 })
 
 test('reindex and delete pass the displayed version, stale writes force a fresh read', async t => {

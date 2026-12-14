@@ -17,10 +17,10 @@
 ## 迭代二的本地使用
 
 1. 登录后在 `/documents` 打开文档管理中心。每批最多 8 份 MD、TXT 或文本型 PDF，共 8 MiB，单份 4 MiB。文本使用 UTF-8，PDF 最多 200 页。提取后的单份正文最多 1 MiB。逐文件显示处理结果，失败时保留已有版本。容量按正文的 UTF-8 字节数和片段数统计，原始文件不落库。
-2. 配置了笔记目录的租户需要先执行一次「同步」。之后文件变动也由这里同步。普通问答、检索调试和状态查询只读取已有索引并核对访问范围。删除笔记索引不删除磁盘文件，下次同步仍可收录。媒体文件由资料库维护。
+2. 配置了笔记目录的租户需要先执行一次「同步」。之后文件变动也由这里同步。普通问答、检索调试和状态查询只读取已有索引并核对访问范围。同步确认某篇笔记已清空时，会移除该篇旧正文和索引。读取失败会保留原快照，扫描不完整时不会批量清理未扫描到的文件。手动删除笔记索引会保留磁盘文件，下次同步仍可收录。媒体文件由资料库维护。
 3. 在 `/knowledge` 输入问题，展开「检索调试」。混合检索显示关键词、向量、按名次融合的 RRF 排序、重排和最终片段。调试本身不生成答案。普通回答可核对原文位置、引用覆盖率和未支撑提示。词面与数字检查不能保证语义正确。
 4. 在 `/incidents` 的「Agent 任务中心」按状态找回本账号的任务和检查点。升级前仅保存了单向摘要的旧任务，首次凭原链接或会话编号找回后才会加入列表。审批只保存评审决定。工具策略和校验在 `api/incident_tools.py`，审计可从任务检查点回读。
-5. 在 `/library` 查看本账号的文本导入队列。排队任务和运行任务优先显示，结束记录保留 7 天。允许重试的失败记录可直接用原文重试。
+5. 在 `/library` 查看本账号的文本导入队列。排队任务和运行任务优先显示，结束记录保留 7 天。允许重试的失败记录可直接用原文重试。如果正文已经入库、任务还没收到成功回执，删除文档时会先确认对应的导入任务已完成，避免旧任务重试时写回正文。需要重新收录时可重新提交文本。
 6. 访客首页提供三组只读历史案例，分别取自工单说明的本地检索与拒答、内置支付服务诊断和审批、临时损坏后恢复 PDF 副本的演练。回放只切换本地步骤。示例根据访客身份下的 `public_samples` 启用，进入示例只填问题。提交问答仍使用访客共享的 24 小时 10 次额度。
 
 PostgreSQL 使用前需要在 `code/agent_workbench/api` 下通过已配置的独立数据库连接运行 `python -m alembic upgrade head`，当前版本为 `0004_retrieval_indexes`。SQLite 本地模式自动建表。LangGraph 任务目录与检查点共用各自的 SQLite 或 PostgreSQL 存储。版本范围和演练步骤见[迁移与回滚](api/migrations/README.md)。
@@ -78,7 +78,7 @@ deploy/   腾讯云 Docker + Nginx + Jenkins 发布脚本（详见 deploy/README
 | `GET /api/incidents/runs/{id}/history` 和 `POST /api/incidents/runs/{id}/resume` | 查看检查点及提交人工决定。 |
 | `GET /api/rag/sample` | 解析并返回示例 Markdown 原文 |
 | `POST /api/rag/import` | 运行工程文档导入图并返回片段卡片 |
-| `GET /api/rag/documents` 和 `POST /api/rag/documents` | 读取租户目录及容量，或按 multipart 重复 `files` 字段上传文档。 |
+| `GET /api/rag/documents` 和 `POST /api/rag/documents` | 从目录读取 `version`。上传采用 multipart，按 `files` 顺序逐个提交 `versions`，新文件留空，同名更新使用选取文件时的版本。旧客户端省略版本时只能新增或原样重传。全部冲突返回 409，混合批次返回 200 并在 `file_errors` 中逐个标注 `DOCUMENT_CHANGED`。遇到冲突请先核对最新正文，再重新选择文件。 |
 | `DELETE /api/rag/documents/{source_id}` 和 `POST /api/rag/documents/{source_id}/reindex` | 移除索引或从已保存正文重建，前端传入列表中的 `version`，版本冲突返回 409。 |
 | `GET /api/imports` 和 `POST /api/imports/{id}/retry` | 分页读取本人文本任务历史及重试失败任务。 |
 | `GET /api/knowledge/status` | 返回已授权的知识库状态，访客额外得到已核验的公开样本文件名。 |

@@ -115,6 +115,25 @@ def _committed_source(row, document_id):
     return source if (doc["title"], doc["content"]) == (row["title"], row["content"]) else None
 
 
+def acknowledge_before_delete(tenant, document):
+    """Close an unfinished import while the authorized catalog row still proves it committed."""
+    if document.origin != "upload" or not document.document_id.startswith("import:"):
+        return
+    job = document.document_id.removeprefix("import:")
+    # Commit the acknowledgement BEFORE deleting from the separate catalog DB.
+    # This update serializes with _write_guard and retry. A late worker loses its
+    # lease, even if the process stops just after the catalog deletion commits.
+    # If deletion fails instead, the original import really did succeed.
+    with database() as conn:
+        changed = conn.execute("""
+            UPDATE imports SET status='succeeded',progress=100,source_id=?,updated_at=?,lease=NULL
+            WHERE id=? AND tenant=? AND status IN ('running','queued','failed')
+              AND title=? AND (content=? OR content='')
+        """, (document.source_id, int(time.time()), job, tenant, document.title, document.body))
+        if changed.rowcount:
+            conn.execute("UPDATE import_runs SET next_retry_at=0,error_code=NULL WHERE job_id=?", (job,))
+
+
 def _finish(job, lease, attempts, source, code):
     now = int(time.time())
     retry = code == "INDEX_FAILED" and attempts < MAX_ATTEMPTS

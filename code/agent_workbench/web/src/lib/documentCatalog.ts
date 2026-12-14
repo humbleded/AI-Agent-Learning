@@ -1,6 +1,6 @@
 import { ref } from "vue";
 import { getJson } from "./api.ts";
-import { isGuest } from "./auth.ts";
+import { apiFetch, isGuest } from "./auth.ts";
 
 export interface CatalogDocument {
   source_id: string;
@@ -96,7 +96,15 @@ export function useDocumentCatalog() {
     }
   }
 
-  async function upload(files: File[]) {
+  function uploadVersions(files: File[]) {
+    const key = (name: string) => name.normalize("NFC").toLowerCase();
+    const byName = new Map(catalog.value?.items
+      .filter(doc => doc.origin === "file")
+      .map(doc => [key(doc.relative_path), doc.version]));
+    return files.map(file => byName.get(key(file.name)) ?? "");
+  }
+
+  async function upload(files: File[], versions = uploadVersions(files)) {
     if (!files.length) return;
     return apply(async () => {
       batch.value = undefined;
@@ -104,7 +112,11 @@ export function useDocumentCatalog() {
         throw new Error("每批最多 8 份文件，共 8 MiB。请分批上传。");
       const body = new FormData();
       files.forEach(file => body.append("files", file));
-      const result = await getJson<UploadResult>(docsPath, { method: "POST", body });
+      versions.forEach(version => body.append("versions", version));
+      const response = await apiFetch(docsPath, { method: "POST", body });
+      const result = await response.json();
+      if (!response.ok && !(response.status === 409 && result.file_errors))
+        throw new Error(result.error?.message ?? result.detail?.message ?? result.detail ?? "上传失败，请刷新目录核对。");
       if (result.items.length + result.file_errors.length !== files.length)
         throw new Error("未能确认所有文件的处理结果，请刷新目录核对。");
       batch.value = result;
@@ -130,5 +142,5 @@ export function useDocumentCatalog() {
     clearTimeout(timer);
   }
 
-  return { catalog, batch, syncStatus, busy, notice, actionError, refreshError, refresh, upload, update, sync, dispose };
+  return { catalog, batch, syncStatus, busy, notice, actionError, refreshError, refresh, uploadVersions, upload, update, sync, dispose };
 }

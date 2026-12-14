@@ -28,7 +28,7 @@ if str(API_DIR) not in sys.path:
 
 from rag_sources import import_samples, persist_ingest
 from rag_evidence import CITATION_GROUP as _CITATION_GROUP, evidence_report
-from rag_v2 import get_store, SyncBusy
+from rag_v2 import DocumentChanged, get_store, SyncBusy
 from platform_storage import MemoryContext
 
 
@@ -327,10 +327,28 @@ class TenantRetriever:
     def visible_sources(self, identifiers=None):
         if not self.vault_ids or self.tenant != vault_tenant():
             return frozenset()
-        # 显式扫描返回的读取器可重新核对整份清单。问答和调试仅复核索引内的路径。
-        current = (scan_sources().ids if self.live_scan else
-                   visible_vault_ids(self.store, self.tenant, identifiers=identifiers))
-        return self.vault_ids & current
+        # 问答和调试只核对已索引路径。显式扫描的旧读取器还要处理目录恢复。
+        if not self.live_scan:
+            return self.vault_ids & visible_vault_ids(self.store, self.tenant, identifiers=identifiers)
+        scan = scan_sources()
+        current = self.vault_ids & scan.ids
+        manifest = self.store.sync_snapshot(self.tenant)["manifest"]
+        if manifest is None or current.issubset(manifest):
+            return current
+        # 路径重新出现时，必须确认仍是原正文，防止清空后删除索引失败却命中旧缓存。
+        unverified = set(current.difference(manifest))
+        catalog = self.store.catalog(self.tenant, "vault")
+        for path in scan.paths:
+            ident = source_id(path)
+            if ident not in unverified or not (row := catalog.get("vault:" + ident)):
+                continue
+            try:
+                body = redact_paths(read_document(path).page_content).strip()
+            except (OSError, RuntimeError, UnicodeError, ValueError):
+                continue
+            if body not in ("", "\ufeff") and sha256(body.encode()).hexdigest() == row["input_fields"].get("content_hash"):
+                unverified.remove(ident)
+        return current - unverified
 
     def retrieve(self, query, *, debug=False):
         # 两次工具调用之间可能撤销授权或删除文件。缓存命中前也必须核对本次可见范围。
@@ -385,7 +403,7 @@ def query_index(tenant, mode, stats, memory_context=None, offline_only=False):
 
 
 def persistent_index(tenant, mode, stats, memory_context=None, offline_only=False, *, sync_generation=None):
-    """显式同步。失败不替换旧正文，只有完整清单能清理已移除的索引。"""
+    """显式同步。读取失败保留快照，读到空白撤下该条，仅凭完整清单清理缺失文件。"""
     if tenant != vault_tenant() or offline_only:
         return query_index(tenant, mode, stats, memory_context, offline_only)
     store = get_store()
@@ -395,7 +413,10 @@ def persistent_index(tenant, mode, stats, memory_context=None, offline_only=Fals
     try:
         previous = store.catalog(tenant, "vault")
         scan = scan_catalog(previous)
-        visible = scan.ids
+        scanned = scan.ids
+        prior_manifest = store.sync_snapshot(tenant)["manifest"]
+        # 读取或写入失败只能沿用原先可见的快照，不能重新授权已被撤下的版本。
+        visible = set(scanned if prior_manifest is None else scanned.intersection(prior_manifest))
         stats.update(scan_status=scan.status, skipped_count=scan.skipped_count, candidate_count=len(scan.paths))
         splitter = MarkdownTextSplitter(chunk_size=900, chunk_overlap=120)
         for path in scan.paths:
@@ -410,21 +431,28 @@ def persistent_index(tenant, mode, stats, memory_context=None, offline_only=Fals
                 continue
             stats["read_count"] += 1
             body = redact_paths(doc.page_content).strip()
-            if not body:
-                stats["empty_count"] += 1
-                continue
-            fields = {"content_hash": sha256(body.encode()).hexdigest(), "version": "vault-split900-120-v1"}
-            old = previous.get(doc_id)
-            if old and old["input_fields"] == fields and old["provider"] == store.embedding.name:
-                continue
             if tenant != vault_tenant():
                 raise SyncBusy
+            old = previous.get(doc_id)
             try:
+                if body in ("", "\ufeff"):
+                    # 已确认该文件被清空，即使其他目录不可读，也不能再检索到它的旧正文。
+                    stats["empty_count"] += 1
+                    visible.discard(ident)
+                    if old and not store.delete(tenant, doc_id, expected_version=old["fingerprint"],
+                                                sync_generation=generation):
+                        raise DocumentChanged
+                    continue
+                fields = {"content_hash": sha256(body.encode()).hexdigest(), "version": "vault-split900-120-v1"}
+                if old and old["input_fields"] == fields and old["provider"] == store.embedding.name:
+                    visible.add(ident)
+                    continue
                 split = splitter.split_text(body)
                 store.put_parts(tenant, doc_id, doc.metadata["title"], body, split, origin="vault", source_id=ident,
                                 relative_path=doc.metadata["relative_path"], input_fields=fields,
                                 expected_version=old["fingerprint"] if old else None,
                                 reject_conflict=True, sync_generation=generation)
+                visible.add(ident)
             except SyncBusy:
                 raise
             except Exception as cause:
@@ -435,8 +463,9 @@ def persistent_index(tenant, mode, stats, memory_context=None, offline_only=Fals
                     stats["scan_status"] = "partial"
         if stats["scan_status"] == "complete" and tenant == vault_tenant():
             for doc_id, row in previous.items():
-                if row["source_id"] not in visible:
+                if row["source_id"] not in scanned:
                     store.delete(tenant, doc_id, expected_version=row["fingerprint"], sync_generation=generation)
+        visible = frozenset(visible)
         stats["indexed_file_count"], stats["chunk_count"] = store.counts(tenant, vault_ids=visible)
         if stats["chunk_count"] > MAX_CHUNKS:
             raise ValueError("knowledge_index_limit")
