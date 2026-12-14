@@ -296,6 +296,181 @@ def test_practice_source_revoked_during_claim_is_not_sent_for_grading(provider, 
     provider.invoke.assert_not_called()
 
 
+@pytest.mark.parametrize("phase", ["author", "grade"])
+def test_practice_source_cleared_while_binding_model_never_reaches_invoke(provider, live_note, phase):
+    if phase == "grade":
+        provider.invoke.return_value = reply({**OPEN, "kind": "short"})
+        token = question("short").json()["question_token"]
+        provider.reset_mock()
+
+    def revoke_while_binding(**kwargs):
+        live_note.write_text("", encoding="utf-8")
+        return provider
+
+    provider.bind.side_effect = revoke_while_binding
+    denied = question("short") if phase == "author" else submit(token, "核对原文")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    provider.bind.assert_called_once()
+    provider.invoke.assert_not_called()
+
+
+@pytest.fixture
+def hybrid_store(provider, monkeypatch):
+    import rag_providers
+    import rag_v2
+    monkeypatch.delenv("WORKBENCH_PRODUCTION", raising=False)
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "other-team")
+    monkeypatch.setenv("WORKBENCH_RERANK_PROTOCOL", "rerank")
+    reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture", url="https://example.invalid")
+
+    def ranked(path, payload):
+        assert path == "/rerank"
+        return {"results": [{"index": i, "relevance_score": 1.0 / (i + 1)}
+                            for i in range(len(payload["documents"]))]}
+
+    # Exercise the actual reranker request construction without making network requests.
+    monkeypatch.setattr(reranker, "post", Mock(side_effect=ranked))
+    engine = rag_v2.create_engine("sqlite://")
+    store = rag_v2.RagStore(engine, rag_providers.FeatureHash(), reranker)
+    monkeypatch.setattr(rag_v2, "get_store", lambda offline_only=False: store)
+    provider.invoke.return_value = reply({**CHOICE, "line": 1})
+    try:
+        yield store
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("action", ["delete", "replace"])
+def test_hybrid_practice_revoked_during_embedding_never_reaches_reranker(hybrid_store, provider, monkeypatch, action):
+    store = hybrid_store
+    source = store.put_text("demo-team", "manual", "检索", QUOTE)
+    embed = store.embedding.embed
+    changes = []
+
+    def change_during_embedding(texts):
+        if texts == ["检索"] and not changes:
+            changes.append(action)
+            if action == "delete":
+                assert store.delete("demo-team", "manual")
+            else:
+                assert store.put_text("demo-team", "manual", "检索", "只能检索更新后的材料。") == source
+        return embed(texts)
+
+    monkeypatch.setattr(store.embedding, "embed", change_during_embedding)
+    denied = question("choice")
+    assert changes == [action]
+    store.reranker.post.assert_not_called()
+    provider.invoke.assert_not_called()
+    assert_error(denied, 422, "PRACTICE_NO_EVIDENCE")
+    if action == "replace":
+        assert question("choice").status_code == 200
+        assert store.reranker.post.call_args.args[1]["documents"] == ["只能检索更新后的材料。"]
+
+
+def test_hybrid_checks_candidates_beyond_limit_and_keeps_valid_hits(hybrid_store, monkeypatch):
+    store = hybrid_store
+    texts = {f"文档{i}的检索内容": f"manual{i}" for i in range(5)}
+    for text, identifier in texts.items():
+        store.put_text("demo-team", identifier, identifier, text)
+    first = store.retrieve("demo-team", "检索", limit=1, debug=True)
+    pool = store.reranker.post.call_args.args[1]["documents"]
+    assert set(pool) == set(texts)
+    revoked = pool[-1]
+    assert first["sources"][0]["excerpt"] != revoked
+    store.reranker.post.reset_mock()
+    embed = store.embedding.embed
+
+    def revoke_last_candidate(inputs):
+        assert store.delete("demo-team", texts[revoked])
+        return embed(inputs)
+
+    monkeypatch.setattr(store.embedding, "embed", revoke_last_candidate)
+    result = store.retrieve("demo-team", "检索", limit=1, debug=True)
+    store.reranker.post.assert_called_once()
+    assert set(store.reranker.post.call_args.args[1]["documents"]) == set(texts) - {revoked}
+    assert len(result["sources"]) == 1
+    assert revoked not in json.dumps(result, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_hybrid_revoked_during_rerank_never_returned_or_cached(hybrid_store, monkeypatch, debug):
+    import platform_cache
+    store = hybrid_store
+    store.put_text("demo-team", "manual", "检索", QUOTE)
+    cache = platform_cache.backend()
+    writes = Mock(wraps=cache.set)
+    monkeypatch.setattr(cache, "set", writes)
+    ranked = store.reranker.post.side_effect
+
+    def revoke_before_response(path, payload):
+        assert payload["documents"] == [QUOTE]
+        assert store.delete("demo-team", "manual")
+        return ranked(path, payload)
+
+    store.reranker.post.side_effect = revoke_before_response
+    result = store.retrieve("demo-team", "检索", debug=debug)
+    store.reranker.post.assert_called_once()
+    assert result["sources"] == []
+    assert QUOTE not in json.dumps(result, ensure_ascii=False)
+    if debug:
+        for stage in ("keyword", "vector", "fusion", "reranked", "title_leads"):
+            assert result[stage] == []
+    for call in writes.call_args_list:
+        if call.args[0].startswith("wb:v2:retrieval:"):
+            assert QUOTE not in call.args[1]
+
+
+def test_hybrid_practice_valid_then_revoked_during_cache_hit(hybrid_store, monkeypatch):
+    import platform_cache
+    store = hybrid_store
+    store.put_text("demo-team", "manual", "检索", QUOTE)
+    response = question("choice")
+    assert response.status_code == 200, response.text
+    assert submit(response.json()["question_token"], "1").json()["source_quote"] == QUOTE
+    assert store.reranker.post.call_args.args[1]["documents"] == [QUOTE]
+    cache = platform_cache.backend()
+    read = cache.get
+    hits = []
+
+    def revoke_after_read(key):
+        raw = read(key)
+        if key.startswith("wb:v2:retrieval:") and raw is not None:
+            assert QUOTE in raw
+            hits.append(key)
+            assert store.delete("demo-team", "manual")
+        return raw
+
+    monkeypatch.setattr(cache, "get", revoke_after_read)
+    assert store.search("demo-team", "检索") == []
+    assert len(hits) == 1
+    store.reranker.post.assert_called_once()
+
+
+def test_hybrid_vault_path_revoked_during_embedding_without_sql_change(hybrid_store, monkeypatch, tmp_path):
+    core = api.knowledge_core()
+    store = hybrid_store
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "demo-team")
+    monkeypatch.setattr(core, "get_store", lambda offline_only=False: store)
+    note = tmp_path / "02-Concepts" / "检索.md"
+    core.persistent_index("demo-team", "hybrid", {})
+    retriever = core.query_index("demo-team", "hybrid", {})
+    assert core.source_id(note) in retriever.visible_sources()
+    before = store.catalog("demo-team", "vault")
+    embed = store.embedding.embed
+
+    def revoke_path(inputs):
+        note.unlink()
+        return embed(inputs)
+
+    monkeypatch.setattr(store.embedding, "embed", revoke_path)
+    result = retriever.retrieve("检索", debug=True)
+    assert not note.exists()
+    assert store.catalog("demo-team", "vault") == before
+    store.reranker.post.assert_not_called()
+    assert result["sources"] == []
+    assert QUOTE not in json.dumps(result, ensure_ascii=False)
+
+
 def test_practice_scenario_followup_keeps_initial_source_version(provider, live_note):
     provider.invoke.side_effect = [reply({**OPEN, "kind": "scenario"}), reply({"observation": "第一次检查完成。"})]
     token = question("scenario").json()["question_token"]

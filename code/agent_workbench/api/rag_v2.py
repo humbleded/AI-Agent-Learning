@@ -83,6 +83,33 @@ class DocumentChanged(RuntimeError):
     pass
 
 
+class _LiveCandidates:
+    """Revalidate only this search's candidate IDs, never passages or vectors."""
+
+    def __init__(self, store, tenant, vault_ids, recheck):
+        self.store = store
+        self.tenant = tenant
+        self.vault_ids = vault_ids
+        self.recheck = recheck
+        self.unchanged = True
+        self.revoked = set()
+
+    def current(self, candidates):
+        pairs = {(doc["source_id"], doc["chunk_id"]) for doc in candidates}
+        # Later stages (including title promotion) must not revive a dropped passage.
+        pairs.difference_update(self.revoked)
+        if not pairs:
+            return set()
+        allowed = self.vault_ids.intersection(source for source, _ in pairs)
+        if allowed and self.recheck:
+            allowed = allowed.intersection(self.recheck(allowed))
+        found = self.store._current_chunks(self.tenant, pairs, allowed)
+        if found != pairs:
+            self.unchanged = False
+            self.revoked.update(pairs - found)
+        return {chunk for _, chunk in found}
+
+
 def digest(*parts):
     return sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -263,14 +290,18 @@ class RagStore:
                     raise ValueError("knowledge_index_limit")
                 yield row
 
-    def has_practice_chunks(self, tenant, versions):
-        # chunk_id incorporates the whole document fingerprint. Verify only the sampled
-        # chunks, with the same tenant and non-vault scope as practice_chunks.
+    def _current_chunks(self, tenant, versions, vault_ids):
+        # chunk_id incorporates the entire document fingerprint. Each check uses
+        # a fresh transaction and the tenant/chunk index, with no lock over provider I/O.
         pair = (cards.c.source_id, chunks.c.chunk_id)
         stmt = sa.select(*pair).select_from(chunks.join(cards)).where(
-            _visible(tenant, ())[0], sa.tuple_(*pair).in_(versions))
+            _visible(tenant, vault_ids)[0], chunks.c.tenant == tenant,
+            chunks.c.chunk_id.in_([key for _, key in versions]))
         with self.engine.connect() as conn:
-            return set(map(tuple, conn.execute(stmt))) == set(versions)
+            return set(map(tuple, conn.execute(stmt))).intersection(versions)
+
+    def has_practice_chunks(self, tenant, versions):
+        return self._current_chunks(tenant, versions, ()) == set(versions)
 
     def counts(self, tenant, *, vault_ids=_ALL_STORED):
         # Internal storage accounting includes retained snapshots. Public status passes a manifest.
@@ -380,24 +411,31 @@ class RagStore:
     def search(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None):
         return self.retrieve(tenant, query, mode, limit, vault_ids=vault_ids)["sources"]
 
-    def retrieve(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None, debug=False):
+    def retrieve(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None, debug=False, recheck=None):
         if mode not in ("bm25", "hybrid") or not tenant or not 1 <= limit <= 20 or not 1 <= len(query.strip()) <= 2000:
             raise ValueError("invalid_search")
         # The committed SQL version prevents stale cache hits even if Redis failed after a write.
+        vault_ids = frozenset(vault_ids or ())
+        live = _LiveCandidates(self, tenant, vault_ids, recheck)
         visible, scope_version = _visible(tenant, vault_ids)
         with self.engine.connect() as conn:
             revisions = [tuple(row) for row in conn.execute(sa.select(
                 cards.c.document_id, cards.c.source_id, cards.c.fingerprint).where(visible).order_by(cards.c.document_id))]
         snapshot = digest(tenant, self.cache_identity, scope_version, revisions, MAX_TENANT_CHUNKS)
-        key = digest("retrieval-v4", snapshot, mode, limit, query, self.embedding.name, self.reranker.name,
+        key = digest("retrieval-v5", snapshot, mode, limit, query, self.embedding.name, self.reranker.name,
                      getattr(self.reranker, "timeout", None), getattr(self.reranker, "fallback", None))
         def compute():
-            return self._search(visible, query, mode, limit, snapshot, revisions, debug)
+            return self._search(visible, query, mode, limit, snapshot, revisions, debug, live)
         # Never prolong an outage by caching fallback order. Debug requests replay all stages.
-        return compute() if debug else platform_cache.cached_search(
-            tenant, key, compute, cacheable=lambda result: not result["rerank_degraded"])
+        if debug:
+            return compute()
+        result = platform_cache.cached_search(
+            tenant, key, compute, cacheable=lambda result: live.unchanged and not result["rerank_degraded"])
+        # Cache reads and writes can also race deletion, including when invalidation failed.
+        valid = live.current(result["sources"])
+        return {**result, "sources": [doc for doc in result["sources"] if doc["chunk_id"] in valid]}
 
-    def _search(self, visible, query, mode, limit, snapshot, revisions, debug):
+    def _search(self, visible, query, mode, limit, snapshot, revisions, debug, live):
         join = chunks.join(cards)
         cols = [chunks.c.chunk_id, chunks.c.body.label("excerpt"), cards.c.source_id,
                 cards.c.title, cards.c.relative_path, cards.c.document_id, cards.c.fingerprint]
@@ -420,7 +458,8 @@ class RagStore:
                     doc = row._asdict()
                     seen[doc.pop("document_id")] = (row.source_id, doc.pop("fingerprint"))
                     docs[row.chunk_id] = doc
-                return docs, seen == {doc_id: (src, rev) for doc_id, src, rev in revisions}
+                live.unchanged = seen == {doc_id: (src, rev) for doc_id, src, rev in revisions}
+                return docs, live.unchanged
             index = keyword_index(snapshot, query_terms, load)
             docs = index.docs
             if not docs:
@@ -468,13 +507,13 @@ class RagStore:
                     output["vector"] = stage(vectors)
                     output["fusion"] = stage((key, fused[key]) for key in ranking)
         if mode == "hybrid" and ranking:
+            # Embedding may have run for seconds. Fence every passage, not only the final top k.
+            valid = live.current(docs[key] for key in ranking)
+            ranking = [key for key in ranking if key in valid]
+        if mode == "hybrid" and ranking:
             indices, reason = rerank_candidates(self.reranker, query, [docs[key]["excerpt"] for key in ranking])
             if reason:
                 output.update(rerank_degraded=True, rerank_reason=reason)
-                from telemetry import span
-                with span("retrieval", "rag.rerank_fallback") as trace:
-                    trace["code"] = reason
-                    trace["source_ids"] = [docs[key]["source_id"] for key in ranking[:limit]]
             ranking = [ranking[i] for i in indices]
             if debug:
                 output["reranked"] = stage((key, None) for key in ranking)
@@ -482,8 +521,25 @@ class RagStore:
         # For exact title/alias lookups, include the primary note before related material.
         # During a reranker outage the final order must be exactly the authorized RRF order.
         leads = [] if output["rerank_degraded"] else title_leads(query, docs)
+        # Recheck after reranking, including title-only hits and discarded debug candidates.
+        candidates = set(ranking).union(leads)
+        stages = ("keyword", "vector", "fusion", "reranked")
         if debug:
+            candidates.update(hit["chunk_id"] for name in stages for hit in output[name])
+        valid = live.current(docs[key] for key in candidates)
+        ranking = [key for key in ranking if key in valid]
+        leads = [key for key in leads if key in valid]
+        if debug:
+            for name in stages:
+                output[name] = [hit for hit in output[name] if hit["chunk_id"] in valid]
+                for rank, hit in enumerate(output[name], 1):
+                    hit["rank"] = rank
             output["title_leads"] = leads
+        if output["rerank_degraded"]:
+            from telemetry import span
+            with span("retrieval", "rag.rerank_fallback") as trace:
+                trace["code"] = output["rerank_reason"]
+                trace["source_ids"] = [docs[key]["source_id"] for key in ranking[:limit]]
         lexical_only = mode == "bm25" or (isinstance(self.embedding, FeatureHash) and isinstance(self.reranker, LocalRerank))
         if lexical_only and not output["rerank_degraded"] and len(query_terms) >= 8:
             # A lone Chinese bigram in a long question is weak evidence for a literal extract.

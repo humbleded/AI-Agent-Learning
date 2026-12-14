@@ -339,6 +339,8 @@ class TenantRetriever:
             return self.vault_ids & visible_vault_ids(self.store, self.tenant, identifiers=identifiers)
         scan = scan_sources()
         current = self.vault_ids & scan.ids
+        if identifiers is not None:
+            current = current.intersection(identifiers)
         manifest = self.store.sync_snapshot(self.tenant)["manifest"]
         if manifest is None or current.issubset(manifest):
             return current
@@ -361,7 +363,7 @@ class TenantRetriever:
         # 两次工具调用之间可能撤销授权或删除文件。缓存命中前也必须核对本次可见范围。
         visible = self.visible_sources()
         result = self.store.retrieve(self.tenant, query.strip(), self.mode, RESULTS_PER_SEARCH,
-                                     vault_ids=visible, debug=debug)
+                                     vault_ids=visible, debug=debug, recheck=self.visible_sources)
         return self.memory.weight(self.tenant, result) if self.memory else result
 
     def search(self, query):
