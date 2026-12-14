@@ -33,7 +33,16 @@ import incident_runs
 import studio_tasks
 import telemetry
 
-app = FastAPI(title="Agent 工作台", version="2.0.0")
+
+class WorkbenchAPI(FastAPI):
+    def build_middleware_stack(self):
+        # add_middleware runs inside ServerErrorMiddleware, whose send wrapper
+        # can start before the server receives a frame. Guard the actual ASGI
+        # callback outside the entire framework stack, including error handling.
+        return studio_tasks.DeliveryMiddleware(super().build_middleware_stack())
+
+
+app = WorkbenchAPI(title="Agent 工作台", version="2.0.0")
 
 
 def load_module(name: str, path: Path) -> ModuleType:
@@ -73,7 +82,6 @@ app.include_router(telemetry.router)
 install_platform(app)
 app.state.knowledge_core = lambda: knowledge_core()
 app.add_middleware(telemetry.TraceMiddleware)
-app.add_middleware(studio_tasks.DeliveryMiddleware)
 
 
 @app.exception_handler(practice.PracticeError)

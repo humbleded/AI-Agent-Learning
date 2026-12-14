@@ -12,6 +12,7 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 import pytest
+from starlette.middleware.errors import ServerErrorMiddleware
 
 import incident_runs
 import main
@@ -239,6 +240,48 @@ def test_studio_change_after_encoding_before_asgi_send(studio_document, monkeypa
                 assert_invalid_result(data)
     history = client.get(TASKS + "/" + sent[0][1]["id"]).json()
     assert_invalid_result(history["result"])
+
+
+@pytest.mark.parametrize("target", ["retrieval", "final"])
+@pytest.mark.parametrize("pause", ["synchronous", "asynchronous"])
+def test_studio_rechecks_after_framework_send_wrapper(studio_document, monkeypatch, target, pause):
+    # Delay the framework's forwarding step, before the server's callback has
+    # received the message. A document change here must win over the old frame.
+    original = ServerErrorMiddleware.__call__
+    dispatch = studio_tasks._EvidenceFrame.dispatch
+    changed, callbacks, received = [], [], []
+
+    async def delayed_forward(self, scope, receive, send):
+        async def forward(message):
+            item = studio_event(message)
+            if item and item[0] == target and not changed:
+                assert MARKER in str(item[1])
+                writer = start_document_change(studio_document, "delete")
+                if pause == "synchronous":
+                    writer.result(timeout=3)
+                else:
+                    await asyncio.wait_for(asyncio.wrap_future(writer), timeout=3)
+                changed.append(target)
+            await send(message)
+
+        await original(self, scope, receive, forward)
+
+    async def observe(frame, message, send):
+        callbacks.append(send)
+        return await dispatch(frame, message, send)
+
+    async def transport(message):
+        item = studio_event(message)
+        if item and changed:
+            received.append(item)
+
+    monkeypatch.setattr(ServerErrorMiddleware, "__call__", delayed_forward)
+    monkeypatch.setattr(studio_tasks._EvidenceFrame, "dispatch", observe)
+    asyncio.run(stream_studio_query(QUERY, transport))
+    assert changed == [target] and received[0][0] == target
+    assert MARKER not in str(received)
+    assert_invalid_result(received[-1][1])
+    assert callbacks and all(callback is transport for callback in callbacks)
 
 
 @pytest.mark.parametrize("consumer", ["slow", "blocked", "cancel"])
