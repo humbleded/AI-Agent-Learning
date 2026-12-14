@@ -277,6 +277,10 @@ def practice_body(text: str) -> str:
     return re.sub(r"(?m)^\s*[-*]\s+\[\[.*?\]\]\s*$", "", text).strip()
 
 
+def practice_version(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
 def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM25Retriever | None:
     scan = scan_sources()
     if scan.error:
@@ -294,6 +298,9 @@ def build_index(stats: dict | None = None, *, for_practice: bool = False) -> BM2
             stats["read_failed_count"] += 1
             continue
         stats["read_count"] += 1
+        if for_practice:
+            # 绑定实际出题时读到的整篇笔记。之后再按路径读取会漏掉两次读取之间的替换。
+            document.metadata["practice_version"] = practice_version(document.page_content)
         body = practice_body(document.page_content) if for_practice else document.page_content
         document.page_content = redact_paths(body)
         previous_count = len(chunks)

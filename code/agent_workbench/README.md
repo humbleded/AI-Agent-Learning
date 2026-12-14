@@ -87,7 +87,7 @@ deploy/   腾讯云 Docker + Nginx + Jenkins 发布脚本（详见 deploy/README
 | `POST /api/knowledge/stream` | 流式执行知识库检索与带引用问答 |
 | `GET /api/knowledge/source/{source_id}` | 按受限编号查看原文（禁止任意路径访问） |
 | `POST /api/practice/questions` | 按主题与题型生成一道练习题 |
-| `POST /api/practice/answers` | 提交作答并返回逐项解析或下一轮场景观察 |
+| `POST /api/practice/answers` | 提交作答，返回逐项解析或下一轮场景观察。批改和重放反馈时会复核出题资料。资料已删除、清空、变更或旧题缺少版本信息时，返回 404 `PRACTICE_NOT_FOUND`，请重新出题。超过 30 分钟返回 422 `PRACTICE_EXPIRED`。 |
 
 ## 教学基线的云端部署与本地验证
 

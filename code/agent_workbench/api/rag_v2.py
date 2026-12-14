@@ -254,7 +254,7 @@ class RagStore:
 
     def practice_chunks(self, tenant):
         # Non-vault tenants draw from their own imported documents, in the same 12,000-chunk budget as search.
-        stmt = (sa.select(cards.c.title, cards.c.source_id, chunks.c.body.label("excerpt"))
+        stmt = (sa.select(cards.c.title, cards.c.source_id, chunks.c.chunk_id, chunks.c.body.label("excerpt"))
                 .select_from(chunks.join(cards)).where(_visible(tenant, ())[0])
                 .order_by(chunks.c.document_id, chunks.c.ordinal).limit(MAX_TENANT_CHUNKS + 1).execution_options(yield_per=100))
         with self.engine.connect() as conn:
@@ -262,6 +262,15 @@ class RagStore:
                 if n == MAX_TENANT_CHUNKS:
                     raise ValueError("knowledge_index_limit")
                 yield row
+
+    def has_practice_chunks(self, tenant, versions):
+        # chunk_id incorporates the whole document fingerprint. Verify only the sampled
+        # chunks, with the same tenant and non-vault scope as practice_chunks.
+        pair = (cards.c.source_id, chunks.c.chunk_id)
+        stmt = sa.select(*pair).select_from(chunks.join(cards)).where(
+            _visible(tenant, ())[0], sa.tuple_(*pair).in_(versions))
+        with self.engine.connect() as conn:
+            return set(map(tuple, conn.execute(stmt))) == set(versions)
 
     def counts(self, tenant, *, vault_ids=_ALL_STORED):
         # Internal storage accounting includes retained snapshots. Public status passes a manifest.

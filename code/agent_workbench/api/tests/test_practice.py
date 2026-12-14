@@ -193,6 +193,163 @@ def test_practice_cached_answer_obeys_live_source_access(provider, monkeypatch, 
     provider.invoke.assert_called_once()
 
 
+@pytest.fixture
+def live_note(provider, tmp_path, monkeypatch):
+    for key in ("WORKBENCH_PRODUCTION", "WORKBENCH_MODEL_PRESET", "WORKBENCH_EMBEDDING_API_KEY",
+                "WORKBENCH_RERANK_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "demo-team")
+    monkeypatch.setenv("WORKBENCH_DATABASE_URL", "sqlite:///" + (tmp_path / "practice.db").as_posix())
+    return tmp_path / "02-Concepts" / "检索.md"
+
+
+def sync_note(path):
+    assert client.post("/api/knowledge/sync").status_code == 202
+    assert client.get("/api/knowledge/sync").json()["status"] == "complete"
+    return client.get("/api/knowledge/source/" + api.knowledge_core().source_id(path))
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["first-grade", "cached-answer"])
+@pytest.mark.parametrize("change", ["cleared", "replaced"])
+def test_practice_revokes_same_path_after_sync(provider, live_note, change, replay):
+    assert QUOTE in sync_note(live_note).json()["content"]
+    provider.invoke.return_value = reply({**OPEN, "kind": "short"})
+    token = question("short").json()["question_token"]
+    provider.invoke.return_value = reply({"verdict": "correct", "feedback": "旧资料的反馈"})
+    if replay:
+        assert submit(token, "核对原文").json()["source_quote"] == QUOTE
+    provider.invoke.reset_mock()
+
+    # The file ID never changes. Even the quoted line survives a replacement.
+    live_note.write_text(" \n" if change == "cleared" else "已更新的说明。\n" + QUOTE, encoding="utf-8")
+    current = sync_note(live_note)
+    if change == "cleared":
+        assert current.status_code == 404 and live_note.exists()
+    else:
+        assert current.json()["content"] == "已更新的说明。\n" + QUOTE
+    denied = submit(token, "核对原文")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    assert QUOTE not in denied.text and "旧资料的反馈" not in denied.text
+    provider.invoke.assert_not_called()
+
+
+def test_practice_unchanged_note_survives_sync_and_feedback_replay(provider, live_note):
+    provider.invoke.side_effect = [reply({**OPEN, "kind": "short"}), reply({"verdict": "correct", "feedback": "已核对"})]
+    token = question("short").json()["question_token"]
+    assert sync_note(live_note).status_code == 200
+    marked = submit(token, "核对原文")
+    assert marked.status_code == 200 and marked.json()["source_quote"] == QUOTE
+    assert sync_note(live_note).status_code == 200
+    assert submit(token, "核对原文").json() == marked.json()
+    assert provider.invoke.call_count == 2
+
+
+def test_practice_changes_between_retrieval_and_authoring_do_not_reach_model(provider, live_note, monkeypatch):
+    core = api.knowledge_core()
+    lookup = core.search_excerpts
+
+    def change_after_read(*args, **kwargs):
+        sources = lookup(*args, **kwargs)
+        live_note.write_text("替换旧资料。\n" + QUOTE, encoding="utf-8")
+        return sources
+
+    monkeypatch.setattr(core, "search_excerpts", change_after_read)
+    provider.invoke.return_value = reply(CHOICE)
+    assert_error(question("choice"), 404, "PRACTICE_NOT_FOUND")
+    provider.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["author", "grade"])
+def test_practice_discards_output_if_note_changes_during_model_call(provider, live_note, phase):
+    if phase == "grade":
+        provider.invoke.return_value = reply({**OPEN, "kind": "short"})
+        token = question("short").json()["question_token"]
+        provider.invoke.reset_mock()
+
+    def change_while_waiting(messages):
+        live_note.write_text("替换旧资料。\n" + QUOTE, encoding="utf-8")
+        return reply(CHOICE if phase == "author" else {"verdict": "correct", "feedback": "旧资料的反馈"})
+
+    provider.invoke.side_effect = change_while_waiting
+    denied = question("choice") if phase == "author" else submit(token, "核对原文")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    assert QUOTE not in denied.text and OPEN["prompt"] not in denied.text and "旧资料的反馈" not in denied.text
+    if phase == "grade":
+        assert_error(submit(token, "核对原文"), 404, "PRACTICE_NOT_FOUND")
+    provider.invoke.assert_called_once()
+
+
+def test_practice_source_revoked_during_claim_is_not_sent_for_grading(provider, live_note, monkeypatch):
+    provider.invoke.return_value = reply({**OPEN, "kind": "short"})
+    token = question("short").json()["question_token"]
+    claim = api.practice.MemoryBackend.replace_if_current
+
+    def clear_on_claim(storage, key, expected, value):
+        won = claim(storage, key, expected, value)
+        if won and key.endswith(":" + token) and json.loads(value).get("claim"):
+            live_note.write_text("", encoding="utf-8")
+        return won
+
+    monkeypatch.setattr(api.practice.MemoryBackend, "replace_if_current", clear_on_claim)
+    provider.invoke.reset_mock()
+    assert_error(submit(token, "核对原文"), 404, "PRACTICE_NOT_FOUND")
+    provider.invoke.assert_not_called()
+
+
+def test_practice_scenario_followup_keeps_initial_source_version(provider, live_note):
+    provider.invoke.side_effect = [reply({**OPEN, "kind": "scenario"}), reply({"observation": "第一次检查完成。"})]
+    token = question("scenario").json()["question_token"]
+    following = submit(token, "查看原文").json()["question_token"]
+    live_note.write_text("已改写的说明。\n" + QUOTE, encoding="utf-8")
+    assert_error(submit(token, "查看原文"), 404, "PRACTICE_NOT_FOUND")
+    assert_error(submit(following, "对比片段"), 404, "PRACTICE_NOT_FOUND")
+    assert provider.invoke.call_count == 2
+
+
+def test_practice_revokes_question_when_only_background_note_changes(provider, live_note):
+    other = live_note.with_name("补充.md")
+    other.write_text("这是第二份材料。", encoding="utf-8")
+    provider.invoke.return_value = reply({**CHOICE, "line": 1})
+    item = question("choice", random=True).json()
+    sources = json.loads(provider.invoke.call_args.args[0][-1].content)["sources"]
+    assert {row["title"] for row in sources} == {"检索", "补充"}
+    background = other if item["source_title"] == "检索" else live_note
+    background.write_text("", encoding="utf-8")
+    assert_error(submit(item["question_token"], "1"), 404, "PRACTICE_NOT_FOUND")
+    provider.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize("random_draw", [False, True])
+def test_practice_catalog_replacement_invalidates_feedback_even_if_quote_survives(
+        provider, live_note, monkeypatch, random_draw):
+    from rag_v2 import get_store
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "other-team")
+    store = get_store(offline_only=True)
+    source = store.put_text("demo-team", "manual", "检索", "先阅读。\n" + QUOTE)
+    provider.invoke.return_value = reply(CHOICE)
+    token = question("choice", random=random_draw).json()["question_token"]
+    assert submit(token, "1").json()["source_quote"] == QUOTE
+    assert store.put_text("demo-team", "manual", "检索", "已改写。\n" + QUOTE) == source
+    denied = submit(token, "1")
+    assert_error(denied, 404, "PRACTICE_NOT_FOUND")
+    assert QUOTE not in denied.text
+    provider.invoke.assert_called_once()
+
+
+def test_practice_unversioned_legacy_turn_cannot_replay_cached_quote(provider, live_note):
+    store = api.practice.TurnStore()
+    owner = ("demo-team", "regression")
+    token = "x" * 32
+    legacy = {"draft": CHOICE, "source": {"quote": QUOTE, "title": "检索", "excerpt": QUOTE},
+              "owner": owner, "vault_source_id": api.knowledge_core().source_id(live_note), "answer": "1",
+              "result": {"verdict": "correct", "source_quote": QUOTE}}
+    store.storage().set(store.key(token, owner), json.dumps(legacy), store.ttl)
+    with pytest.raises(api.practice.PracticeError) as error:
+        store.submit(api.knowledge_core(), token, owner, "1")
+    assert error.value.status == 404 and error.value.code == "PRACTICE_NOT_FOUND"
+    provider.invoke.assert_not_called()
+
+
 def test_evidence_refusal_requested_mode_and_token_expiry(provider, monkeypatch):
     provider.invoke.side_effect = [reply({"kind": "insufficient"}), reply({**OPEN, "kind": "short"}), reply(CHOICE)]
     assert_error(question("auto"), 422, "PRACTICE_NO_EVIDENCE")

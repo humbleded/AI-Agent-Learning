@@ -29,12 +29,13 @@ interface Turn {
   answer: string;
   retryAnswer?: string;
   failure?: string;
-  expired?: boolean;
+  invalidated?: boolean;
   grade?: Grade;
 }
 interface Exercise {
   topic: string;
   mode: Mode;
+  random: boolean;
   question: Question;
   turns: Turn[];
 }
@@ -101,12 +102,13 @@ async function generate(input = topic.value, selectedMode = mode.value, random =
   pending.value = "question";
   error.value = "";
   try {
-    const history = random ? exercises.value : exercises.value.filter(e => e.topic === subject);
+    const valid = exercises.value.filter(e => !e.turns.some(turn => turn.invalidated));
+    const history = random ? valid : valid.filter(e => e.topic === subject);
     const previous_prompts = history.slice(-3).map(e => e.question.prompt);
-    const recentTitles = new Set(exercises.value.map(e => e.question.source_title).reverse());
+    const recentTitles = new Set(valid.map(e => e.question.source_title).reverse());
     const input = random ? { random: true, previous_sources: [...recentTitles].slice(0, 8) } : { topic: subject.slice(0, 160) };
     const q = await post<Question>("questions", { ...input, mode: selectedMode, previous_prompts });
-    exercises.value.push({ topic: q.topic, mode: selectedMode, question: q, turns: [{ prompt: q.prompt, token: q.question_token, answer: "" }] });
+    exercises.value.push({ topic: q.topic, mode: selectedMode, random, question: q, turns: [{ prompt: q.prompt, token: q.question_token, answer: "" }] });
     showQuestion(exercises.value.length - 1);
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -116,7 +118,7 @@ async function generate(input = topic.value, selectedMode = mode.value, random =
 }
 async function submit(turn: Turn, answer: string) {
   const exercise = current.value;
-  if (!exercise || pending.value || turn.grade || !answer.trim() || (turn.retryAnswer !== undefined && turn.retryAnswer !== answer)) return;
+  if (!exercise || pending.value || turn.grade || turn.invalidated || !answer.trim() || (turn.retryAnswer !== undefined && turn.retryAnswer !== answer)) return;
   pending.value = "answer";
   error.value = "";
   turn.failure = undefined;
@@ -133,7 +135,8 @@ async function submit(turn: Turn, answer: string) {
     // A lost response can arrive after the server has already accepted the first answer.
     turn.retryAnswer = answer;
     turn.failure = errorMessage(cause);
-    turn.expired = cause instanceof PracticeRequestError && cause.code === "PRACTICE_EXPIRED";
+    turn.invalidated = cause instanceof PracticeRequestError &&
+      (cause.code === "PRACTICE_EXPIRED" || cause.code === "PRACTICE_NOT_FOUND");
   } finally {
     pending.value = null;
   }
@@ -192,7 +195,7 @@ function optionStatus(turn: Turn, index: number) {
         </form>
         <template v-else><h3>你的回答</h3><p class="original">{{ turn.answer }}</p></template>
         <p v-if="turn.failure" class="error-note" role="alert">{{ turn.failure }}</p>
-        <button v-if="turn.expired" type="button" class="action retry" :disabled="!!pending" @click="generate(current.topic, current.mode)">重新出题</button>
+        <button v-if="turn.invalidated" type="button" class="action retry" :disabled="!!pending" @click="generate(current.topic, current.mode, current.random)">重新出题</button>
         <button v-else-if="turn.retryAnswer !== undefined && !turn.grade" type="button" class="action retry" :disabled="!!pending" @click="submit(turn, turn.retryAnswer)">用原答案重新获取反馈</button>
         <div v-if="turn.grade" class="feedback" aria-live="polite">
           <h3>{{ verdicts[turn.grade.verdict] }}</h3>

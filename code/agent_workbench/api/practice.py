@@ -118,7 +118,7 @@ OBSERVER = """你扮演教学模拟中的现场，只返回学习者所选择的
 不得声称在真实系统执行操作。用通俗中文，只返回 JSON，例如 {"observation":"日志显示同一编号在两分钟内出现两次，第二条没有完成时间。"}。"""
 
 
-def ask_json(core, instruction, data):
+def ask_json(core, instruction, data, *, verify):
     # 字段作为普通文本数据送入模型，不开放文件、网络、命令或其他工具。
     def clean(value):
         if isinstance(value, str):
@@ -129,10 +129,18 @@ def ask_json(core, instruction, data):
             return {key: clean(item) for key, item in value.items()}
         return value
 
+    # Reject a stale question before initializing any model client.
+    verify()
     payload = json.dumps(clean(data), ensure_ascii=False)
     try:
         model = core.create_model().bind(response_format={"type": "json_object"},
                                          extra_body={"thinking": {"type": "disabled"}, "max_tokens": 2400})
+    except Exception as cause:
+        raise model_error() from cause
+    # Model initialization and acquiring a grading claim can both take time.
+    # Validate the materials at the actual handoff, without holding database or Redis locks.
+    verify()
+    try:
         with span("model", "practice.generate") as metric:
             response = model.invoke([SystemMessage(content=instruction), HumanMessage(content=payload)])
             usage = getattr(response, "usage_metadata", None) or {}
@@ -154,6 +162,8 @@ class Turn(BaseModel):
     owner: tuple[str, str] = ("", "")
     vault_source_id: str | None = None
     document_source_id: str | None = None
+    # Server-only bindings for every excerpt used by the author, including background notes.
+    source_versions: tuple[tuple[str, str], ...] = ()
     answer: str | None = None
     result: dict | None = None
     claim: str | None = None
@@ -202,6 +212,8 @@ class TurnStore:
                 raise BackendUnavailable("invalid practice state") from exc
             if turn.owner != owner:
                 raise PracticeError(404, "PRACTICE_NOT_FOUND", "当前账号没有这道题。")
+            if not turn.source_versions or turn.result is not None:
+                check_source(core, turn)
             if turn.answer is not None and answer != turn.answer:
                 raise PracticeError(409, "PRACTICE_ANSWERED", "本题已收到首次作答。请回看反馈或开始下一题。")
             if turn.claim and turn.claim_until > time():
@@ -209,7 +221,6 @@ class TurnStore:
                     raise PracticeError(503, "PRACTICE_PENDING", "首次作答仍在批改，请稍后用相同答案重试。")
                 sleep(0.1)
                 continue
-            check_source(core, turn)
             if turn.result is not None:
                 return turn.result
             if turn.draft.kind == "choice" and answer not in ("0", "1", "2", "3"):
@@ -221,6 +232,7 @@ class TurnStore:
             try:
                 with tracing_context(enabled=False):
                     result = grade(core, self, turn, answer)
+                # Covers local choice grading as well as changes while waiting for the model.
                 check_source(core, turn)
                 result["source_quote"] = None if result["verdict"] == "continue" else turn.source["quote"]
             except Exception:
@@ -235,16 +247,17 @@ class TurnStore:
 
 
 def check_source(core, turn):
-    if turn.vault_source_id:
-        require_access(core, turn.owner[0], {turn.vault_source_id})
-    elif turn.document_source_id:
-        from rag_v2 import get_store
-        try:
-            doc = get_store(offline_only=True).read_source(turn.owner[0], turn.document_source_id)
-        except ValueError:
-            doc = None
-        if not doc or turn.source["quote"] not in doc["content"]:
-            raise PracticeError(404, "PRACTICE_NOT_FOUND", "出题资料已移除或更新，请重新出题。")
+    ident = turn.vault_source_id or turn.document_source_id
+    if core is None and not ident:  # Detached turns without a knowledge provider.
+        return
+    # Redis turns issued before version binding cannot establish what was read.
+    if not ident or ident not in {source for source, _ in turn.source_versions}:
+        raise material_changed()
+    require_access(core, turn.owner[0], turn.vault_source_id is not None, turn.source_versions)
+
+
+def material_changed():
+    return PracticeError(404, "PRACTICE_NOT_FOUND", "出题资料已移除或更新，请重新出题。")
 
 
 class AuthorState(TypedDict, total=False):
@@ -254,12 +267,25 @@ class AuthorState(TypedDict, total=False):
     resolved_topic: str
     draft: Draft
     from_vault: bool
+    source_versions: tuple[tuple[str, str], ...]
 
 
-def require_access(core, tenant, source_ids):
-    # Check again before sending excerpts to the model and before serving a cached answer.
-    if tenant != core.vault_tenant() or not source_ids.issubset(core.scan_sources().ids):
-        raise PracticeError(404, "PRACTICE_NOT_FOUND", "对应资料已不在当前读取范围内，请重新出题。")
+def require_access(core, tenant, from_vault, versions):
+    if not versions or from_vault != (tenant == core.vault_tenant()):
+        raise material_changed()
+    if not from_vault:
+        from rag_v2 import get_store
+        if not get_store(offline_only=True).has_practice_chunks(tenant, versions):
+            raise material_changed()
+        return
+    # Keep live scope and scan budgets. Read only the selected notes, once per distinct path.
+    try:
+        paths = {core.source_id(path): path for path in core.scan_sources().paths}
+        for ident, version in set(versions):
+            if ident not in paths or core.practice_version(core.read_document(paths[ident]).page_content) != version:
+                raise material_changed()
+    except (OSError, RuntimeError, UnicodeError, ValueError):
+        raise material_changed() from None
 
 
 def practice_excerpts(core, sources):
@@ -269,7 +295,8 @@ def practice_excerpts(core, sources):
         lines = [line for raw in body.splitlines() if (line := raw.strip())
                  and not line.startswith(("#", "```", "~~~")) and any(ch.isalnum() for ch in line)]
         if lines:
-            yield {"title": title, "source_id": source["source_id"], "lines": lines}
+            version = source.get("practice_version") or source["chunk_id"]
+            yield {"title": title, "source_id": source["source_id"], "lines": lines, "version": version}
 
 
 def sample_documents(excerpts, previous_sources):
@@ -313,13 +340,18 @@ def make_author(get_core):
 
     def draft(state):
         request, sources = state["request"], state["sources"]
-        if state["from_vault"]:
-            require_access(get_core(), state["tenant"], {s["source_id"] for s in sources})
+        core = get_core()
+        versions = tuple((s["source_id"], s["version"]) for s in sources)
+
+        def verify():
+            require_access(core, state["tenant"], state["from_vault"], versions)
+
         numbered = [{"source": i, "title": s["title"], "lines": dict(enumerate(s["lines"], 1))}
                     for i, s in enumerate(sources, 1)]
-        raw = ask_json(get_core(), AUTHOR, {"topic": state["resolved_topic"], "mode": request["mode"],
-                                           "random": request["random"], "previous_prompts": request["previous_prompts"],
-                                           "sources": numbered})
+        raw = ask_json(core, AUTHOR, {"topic": state["resolved_topic"], "mode": request["mode"],
+                                     "random": request["random"], "previous_prompts": request["previous_prompts"],
+                                     "sources": numbered}, verify=verify)
+        verify()
         if raw.get("kind") == "insufficient":
             raise insufficient()
         try:
@@ -332,7 +364,7 @@ def make_author(get_core):
                 raise ValueError("duplicate question")
         except (ValueError, IndexError) as cause:
             raise model_error() from cause
-        return {"draft": question}
+        return {"draft": question, "source_versions": versions}
 
     graph = StateGraph(AuthorState)
     graph.add_node("retrieve", retrieve)
@@ -350,7 +382,8 @@ def grade(core, store, turn, answer):
                 "feedback": q.rubric, "option_explanations": q.option_explanations,
                 "correct_index": q.correct_index, "next_prompt": None, "question_token": None}
     if q.kind == "scenario" and turn.previous is None:
-        raw = ask_json(core, OBSERVER, {"prompt": q.prompt, "answer": answer})
+        raw = ask_json(core, OBSERVER, {"prompt": q.prompt, "answer": answer},
+                       verify=lambda: check_source(core, turn))
         try:
             observation = Observation.model_validate(raw).observation
         except ValueError as cause:
@@ -361,11 +394,13 @@ def grade(core, store, turn, answer):
         return {"verdict": "continue", "feedback": feedback, "next_prompt": next_prompt,
                 "question_token": store.put(Turn(draft=q, source=turn.source, previous=previous, owner=turn.owner,
                                                  vault_source_id=turn.vault_source_id,
+                                                 source_versions=turn.source_versions,
                                                  document_source_id=turn.document_source_id)),
                 "option_explanations": [], "correct_index": None}
 
     raw = ask_json(core, GRADER, {"kind": q.kind, "prompt": q.prompt, "rubric": q.rubric,
-                                 "source": turn.source, "previous_turn": turn.previous, "answer": answer})
+                                 "source": turn.source, "previous_turn": turn.previous, "answer": answer},
+                   verify=lambda: check_source(core, turn))
     try:
         result = OpenGrade.model_validate(raw)
         if result.next_prompt is not None:
@@ -395,6 +430,7 @@ def router_for(get_core):
         source = {"title": material["title"], "excerpt": "\n".join(material["lines"]),
                   "quote": material["lines"][draft.line - 1]}
         turn = Turn(draft=draft, source=source, owner=(user.tenant, user.username),
+                    source_versions=state["source_versions"],
                     vault_source_id=material["source_id"] if state["from_vault"] else None,
                     document_source_id=None if state["from_vault"] else material["source_id"])
         return {"question_token": store.put(turn), "kind": draft.kind, "prompt": draft.prompt,
