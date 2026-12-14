@@ -6,11 +6,15 @@ from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import httpx
+from langchain_core.messages import AIMessage
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 import main
+import platform_auth
+import platform_cache
+import platform_storage
 import rag_lexical
 import rag_providers
 import rag_v2
@@ -139,6 +143,183 @@ def test_verified_offsets_and_changed_or_revoked_evidence(store):
     assert reason == "INVALID_CITATIONS" and not report["offsets"]
     assert "定位" in report["warnings"][0]
     assert store.citation_locations("private", [card]) == {}
+
+
+@pytest.fixture
+def revoke_document(store, owner_client, request):
+    # "portfixture" selects only this source. "工单服务" also finds the unaffected second document.
+    store.put_text(TENANT, "first", "配置", "工单服务默认端口为 8000，标识 portfixture")
+
+    def revoke():
+        if request.param == "delete":
+            assert store.delete(TENANT, "first")
+        else:
+            store.put_text(TENANT, "first", "配置", "工单服务新端口为 9000，标识 portfixture")
+
+    return Mock(side_effect=revoke)
+
+
+def watch_cached_result(store, monkeypatch, query, mode):
+    marker = "默认端口为 8000"
+    assert marker in str(store.search(TENANT, query, mode))
+    backend = platform_cache.backend()
+    read = backend.get
+    hits = []
+
+    def observe(key):
+        value = read(key)
+        if key.startswith("wb:v2:retrieval:") and value and marker in value:
+            hits.append(key)
+        return value
+
+    monkeypatch.setattr(backend, "get", observe)
+    return hits
+
+
+@pytest.mark.parametrize("mode", ["bm25", "hybrid"])
+@pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
+@pytest.mark.parametrize("debug", [False, True])
+def test_revoked_while_weighting_memory_removed_from_every_stage(store, monkeypatch, mode, revoke_document, debug):
+    query = "工单服务"
+    memory_data = {"kind": "semantic", "source": "测试", "content": query + " 默认端口"}
+    client.post("/api/memory", json=memory_data).raise_for_status()
+    relevant = platform_storage._relevant
+
+    def revoke_while_weighting(user, question):
+        matches = relevant(user, question)
+        assert matches
+        revoke_document()
+        return matches
+
+    monkeypatch.setattr(platform_storage, "_relevant", revoke_while_weighting)
+    if debug:
+        response = client.post("/api/knowledge/debug", json={"question": query, "mode": mode, "use_memory": True})
+        response.raise_for_status()
+        result = response.json()
+    else:
+        hits = watch_cached_result(store, monkeypatch, query, mode)
+        user = platform_auth.Principal("regression", TENANT, "admin")
+        memory = platform_storage.MemoryContext(user, query)
+        result = main.knowledge_core().query_index(TENANT, mode, {}, memory).retrieve(query)
+        assert hits
+    revoke_document.assert_called_once()
+    assert "默认端口为 8000" not in str(result)
+    assert [card["title"] for card in result["sources"]] == ["部署"]
+    if debug:
+        for stage in ("keyword", "vector", "fusion", "reranked"):
+            expected = [("部署", 1)] if stage == "keyword" or mode == "hybrid" else []
+            assert [(card["title"], card["rank"]) for card in result[stage]] == expected
+
+
+def assert_revoked_final(final):
+    assert final["refused"] and final["reason_code"] == "INVALID_CITATIONS"
+    assert "8000" not in str(final)
+    assert final["sources"] == []
+    report = final["citation_check"]
+    assert report["offsets"] == {}
+    assert report["claim_count"] == report["unsupported_count"] == 0
+    assert report["coverage"] is None
+
+
+@pytest.mark.parametrize("mode", ["bm25", "hybrid"])
+@pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_local_stream_revoked_at_citation_lookup_after_cache_hit(store, monkeypatch, mode, revoke_document, timing):
+    query = "portfixture"
+    hits = watch_cached_result(store, monkeypatch, query, mode)
+    locate = rag_v2.RagStore.citation_locations
+
+    def revoke_at_lookup(self, tenant, sources, **kwargs):
+        if revoke_document.called or not sources:
+            return locate(self, tenant, sources, **kwargs)
+        assert hits and "8000" in str(sources)
+        if timing == "before":
+            revoke_document()
+        offsets = locate(self, tenant, sources, **kwargs)
+        if timing == "after":
+            assert offsets == {"K1": 0}
+            revoke_document()
+        return offsets
+
+    monkeypatch.setattr(rag_v2.RagStore, "citation_locations", revoke_at_lookup)
+    response = client.post("/api/knowledge/stream", json={"question": query, "mode": mode})
+    response.raise_for_status()
+    revoke_document.assert_called_once()
+    events = [(block.splitlines()[0][7:], json.loads(block.splitlines()[1][6:]))
+              for block in response.text.strip().split("\n\n")]
+    assert [event for event, _ in events[-2:]] == ["retrieval", "final"]
+    assert "8000" not in response.text
+    assert events[-2][1]["sources"] == []
+    assert events[-1][1]["answer_provider"] == "local:extractive"
+    assert_revoked_final(events[-1][1])
+
+
+def model_search(query, call_id="q1"):
+    return AIMessage(content="", tool_calls=[{"id": call_id, "name": "search_knowledge", "args": {"query": query}}])
+
+
+def use_test_model(core, monkeypatch):
+    model = Mock(model_name="local-test-model")
+    model.bind_tools.return_value = model
+    monkeypatch.setattr(core, "create_model", lambda: model)
+    monkeypatch.setattr(core, "answer_provider", lambda _: model.model_name)
+    return model
+
+
+@pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
+@pytest.mark.parametrize("provider", ["local", "model"])
+def test_source_revoked_between_retrieval_and_final_events(monkeypatch, revoke_document, provider):
+    core = main.knowledge_core()
+    if provider == "model":
+        model = use_test_model(core, monkeypatch)
+        model.invoke.side_effect = [model_search("portfixture"), AIMessage(content="端口为 8000。[K1]")]
+    events = core.stream_knowledge("portfixture", tenant=TENANT, mode="bm25")
+    first = next(part for part in events if part["event"] == "retrieval")
+    assert "8000" in first["data"]["sources"][0]["excerpt"]
+    revoke_document()
+    remaining = list(events)
+    assert "8000" not in str(remaining)
+    assert remaining[-1]["event"] == "final"
+    assert_revoked_final(remaining[-1]["data"])
+    if provider == "model":
+        model.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
+@pytest.mark.parametrize("timing", ["bind", "invoke", "history"])
+def test_model_stream_rechecks_all_tool_history_before_invoking_and_returning(monkeypatch, revoke_document, timing):
+    core = main.knowledge_core()
+    model = use_test_model(core, monkeypatch)
+    searches = 2 if timing == "history" else 1
+
+    def bind(*args, **kwargs):
+        if timing != "invoke" and model.invoke.call_count == searches:
+            revoke_document()
+        return model
+
+    def invoke(messages):
+        if model.invoke.call_count == 1:
+            return model_search("portfixture")
+        if timing == "history" and model.invoke.call_count == 2:
+            return model_search("部署", "q2")
+        if timing == "invoke":
+            assert "8000" in messages[-1].content
+            revoke_document()
+        return AIMessage(content="端口为 8000。[K1]")
+
+    model.bind_tools.side_effect = bind
+    model.invoke.side_effect = invoke
+    events = list(core.stream_knowledge("portfixture", tenant=TENANT, mode="hybrid"))
+    retrievals = [part["data"] for part in events if part["event"] == "retrieval"]
+    assert len(retrievals) == searches and "8000" in str(retrievals[0])
+    if timing == "history":
+        assert [s["title"] for s in retrievals[1]["sources"]] == ["部署"]
+    revoke_document.assert_called_once()
+    assert model.invoke.call_count == searches + (timing == "invoke")
+    assert events[-1]["event"] == "final"
+    final = events[-1]["data"]
+    assert final["refused"] and final["reason_code"] == "INVALID_CITATIONS"
+    assert "8000" not in str(final) and "K1" not in final["citation_check"]["offsets"]
 
 
 def test_postgres_dialect_compiles_authorized_debug_and_position_statements(store, monkeypatch):

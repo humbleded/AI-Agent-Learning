@@ -362,9 +362,13 @@ class TenantRetriever:
     def retrieve(self, query, *, debug=False):
         # 两次工具调用之间可能撤销授权或删除文件。缓存命中前也必须核对本次可见范围。
         visible = self.visible_sources()
-        result = self.store.retrieve(self.tenant, query.strip(), self.mode, RESULTS_PER_SEARCH,
-                                     vault_ids=visible, debug=debug, recheck=self.visible_sources)
-        return self.memory.weight(self.tenant, result) if self.memory else result
+        return self.store.retrieve(self.tenant, query.strip(), self.mode, RESULTS_PER_SEARCH,
+                                   vault_ids=visible, debug=debug, recheck=self.visible_sources,
+                                   weight=self.memory.weight if self.memory else None)
+
+    def current_sources(self, sources):
+        return self.store.current_sources(self.tenant, sources, vault_ids=self.vault_ids,
+                                          recheck=self.visible_sources)
 
     def search(self, query):
         result = self.retrieve(query)
@@ -557,6 +561,7 @@ class KnowledgeState(TypedDict):
     reason_code: str | None
     next_step: str
     citation_check: dict
+    source_changed: bool
 
 
 # After valid groups are removed, only bracketed source-like labels are reserved.
@@ -628,6 +633,31 @@ def verify_answer(candidate, sources, retriever, *, extractive=False):
     return answer, reason, report
 
 
+def _current_sources(retriever, sources, offsets=None):
+    if not sources or not isinstance(retriever, TenantRetriever):
+        return sources
+    if offsets is not None:
+        sources = [card for card in sources if card["citation_id"] in offsets]
+    return retriever.current_sources(sources)
+
+
+def _public_cards(sources):
+    return [{k: v for k, v in card.items() if k != "chunk_id"} for card in sources]
+
+
+def _final_evidence(retriever, sources, answer, reason, report, next_step, *, changed=False):
+    # A previous SSE yield may have paused this generator. Do not reuse its cards,
+    # even if their offsets were valid at the time of verification.
+    current = _current_sources(retriever, sources, report["offsets"])
+    if changed or len(current) != len(sources):
+        ids = {card["citation_id"] for card in current}
+        answer, reason, next_step = _INVALID_ANSWER, "INVALID_CITATIONS", "资料已变化，请重新查询。"
+        report = {"claim_count": 0, "unsupported_count": 0, "coverage": None, "warnings": [next_step],
+                  "offsets": {k: v for k, v in report["offsets"].items() if k in ids}}
+    return {"answer": answer, "reason_code": reason, "refused": reason is not None,
+            "next_step": next_step, "citation_check": report, "sources": _public_cards(current)}
+
+
 def search_excerpts(retriever: BM25Retriever, query: str, *, prefer_note_title: bool = False) -> list[dict]:
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
         raise ValueError("invalid_search_query")
@@ -661,8 +691,13 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
             raise ValueError("context_budget_exceeded")
         try:
             from telemetry import span
+            bound = model.bind_tools([search_knowledge], tool_choice=choice, parallel_tool_calls=False)
+            # The message history contains every previous tool result. Never send a
+            # partial history: even an earlier model response can quote removed text.
+            if len(_current_sources(retriever, state["sources"])) != len(state["sources"]):
+                return {"source_changed": True}
             with span("model", "knowledge.answer") as trace:
-                response = model.bind_tools([search_knowledge], tool_choice=choice, parallel_tool_calls=False).invoke(state["messages"])
+                response = bound.invoke(state["messages"])
                 usage = getattr(response, "usage_metadata", None) or {}
                 if "total_tokens" in usage:
                     trace["tokens"] = usage["total_tokens"]
@@ -699,6 +734,9 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
 
     def search(state: KnowledgeState):
         sources = list(state["sources"])
+        # A follow-up search term may itself be derived from a previous passage.
+        if len(_current_sources(retriever, sources)) != len(sources):
+            return {"source_changed": True, "search_runs": []}
         existing = {source["chunk_id"]: source for source in sources}
         messages = []
         runs = []
@@ -738,8 +776,10 @@ def build_knowledge_graph(retriever: BM25Retriever, model):
     graph.add_node("search", search)
     graph.add_node("finish", finish)
     graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", lambda state: "search" if state["messages"][-1].tool_calls else "finish")
-    graph.add_conditional_edges("search", lambda state: "finish" if state["searches"] >= MAX_SEARCHES and not state["sources"] else "agent")
+    graph.add_conditional_edges("agent", lambda state: "search" if not state.get("source_changed")
+                                and state["messages"][-1].tool_calls else "finish")
+    graph.add_conditional_edges("search", lambda state: "finish" if state.get("source_changed")
+                                or (state["searches"] >= MAX_SEARCHES and not state["sources"]) else "agent")
     graph.add_edge("finish", END)
     return graph.compile()
 
@@ -795,12 +835,13 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
                         quote = quote.translate(str.maketrans({"[": "(", "]": ")", "【": "(", "［": "("}))
                         answer.append("原文摘录：" + " ".join(quote.split())[:240] + " [" + card["citation_id"] + "]")
                     checked, reason, report = verify_answer("\n".join(answer), cards, retriever, extractive=True)
-                cards = [{k: v for k, v in card.items() if k != "chunk_id"} for card in cards]
-                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": cards, "search_count": 1,
+                current = _current_sources(retriever, cards, report["offsets"])
+                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": _public_cards(current), "search_count": 1,
                                                         **rerank_status(retriever)}}
-                yield {"event": "final", "data": {"answer": checked, "sources": cards, "search_count": 1, "refused": reason is not None,
-                        "reason_code": reason, "next_step": "请换用资料中的关键词。" if reason else "", "answer_provider": "local:extractive",
-                        "mode": mode, "model_calls": 0, "tokens": 0, "citation_check": report, **rerank_status(retriever),
+                evidence = _final_evidence(retriever, current, checked, reason, report,
+                                           "请换用资料中的关键词。" if reason else "", changed=len(current) != len(cards))
+                yield {"event": "final", "data": {**evidence, "search_count": 1, "answer_provider": "local:extractive",
+                        "mode": mode, "model_calls": 0, "tokens": 0, **rerank_status(retriever),
                         **memory_receipt(memory_context)}}
                 return
             try:
@@ -812,24 +853,26 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
             graph = build_knowledge_graph(retriever, model)
             state = {"messages": [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=redact_paths(question.strip()))],
                      "searches": 0, "sources": [], "search_runs": [], "answer": "", "refused": False,
-                     "reason_code": None, "next_step": ""}
+                     "reason_code": None, "next_step": "", "source_changed": False}
             for update in graph.stream(state, stream_mode="updates", config={"recursion_limit": 8}):
                 for node, values in update.items():
                     state.update(values)
                     if node == "search":
                         for run in state["search_runs"]:
-                            cards = [{key: value for key, value in source.items() if key != "chunk_id"} for source in run["sources"]]
-                            yield {"event": "retrieval", "data": {**run, "sources": cards}}
-                    elif node == "agent":
+                            current = _current_sources(retriever, state["sources"])
+                            ids = {card["chunk_id"] for card in current}
+                            cards = [card for card in run["sources"] if card["chunk_id"] in ids]
+                            query = run["query"] if len(current) == len(state["sources"]) else ""
+                            yield {"event": "retrieval", "data": {**run, "query": query, "sources": _public_cards(cards)}}
+                    elif node == "agent" and not state["source_changed"]:
                         label = "模型已选择搜索词，准备检索资料" if state["messages"][-1].tool_calls else "模型已根据资料生成候选回答，正在检查引用"
                         yield {"event": "step", "data": {"node": node, "label": label}}
                     elif node == "finish":
-                        cards = [{key: value for key, value in source.items() if key != "chunk_id"} for source in state["sources"]]
-                        yield {"event": "final", "data": {"answer": state["answer"], "sources": cards, "search_count": state["searches"], "refused": state["refused"],
+                        evidence = _final_evidence(retriever, state["sources"], state["answer"], state["reason_code"],
+                                                   state["citation_check"], state["next_step"], changed=state["source_changed"])
+                        yield {"event": "final", "data": {**evidence, "search_count": state["searches"],
                                                          "mode": mode, "answer_provider": getattr(model, "model_name", ANSWER_MODEL),
                                                          "model_calls": sum(isinstance(m, AIMessage) for m in state["messages"]),
-                                                         "citation_check": state["citation_check"], **rerank_status(retriever),
-                                                         **memory_receipt(memory_context),
-                                                         "reason_code": state["reason_code"], "next_step": state["next_step"]}}
+                                                         **rerank_status(retriever), **memory_receipt(memory_context)}}
     except Exception as cause:
         yield {"event": "error", "data": failure_data(cause)}

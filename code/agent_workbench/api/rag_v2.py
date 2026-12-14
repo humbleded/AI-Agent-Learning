@@ -411,7 +411,12 @@ class RagStore:
     def search(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None):
         return self.retrieve(tenant, query, mode, limit, vault_ids=vault_ids)["sources"]
 
-    def retrieve(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None, debug=False, recheck=None):
+    def current_sources(self, tenant, sources, *, vault_ids, recheck):
+        live = _LiveCandidates(self, tenant, vault_ids, recheck)
+        valid = live.current(sources)
+        return [doc for doc in sources if doc["chunk_id"] in valid]
+
+    def retrieve(self, tenant, query, mode="hybrid", limit=4, *, vault_ids=None, debug=False, recheck=None, weight=None):
         if mode not in ("bm25", "hybrid") or not tenant or not 1 <= limit <= 20 or not 1 <= len(query.strip()) <= 2000:
             raise ValueError("invalid_search")
         # The committed SQL version prevents stale cache hits even if Redis failed after a write.
@@ -425,17 +430,21 @@ class RagStore:
         key = digest("retrieval-v5", snapshot, mode, limit, query, self.embedding.name, self.reranker.name,
                      getattr(self.reranker, "timeout", None), getattr(self.reranker, "fallback", None))
         def compute():
-            return self._search(visible, query, mode, limit, snapshot, revisions, debug, live)
+            return self._search(visible, query, mode, limit, snapshot, revisions, debug, live,
+                                weight if debug else None)
         # Never prolong an outage by caching fallback order. Debug requests replay all stages.
         if debug:
             return compute()
         result = platform_cache.cached_search(
             tenant, key, compute, cacheable=lambda result: live.unchanged and not result["rerank_degraded"])
-        # Cache reads and writes can also race deletion, including when invalidation failed.
+        # Personalization stays outside the shared cache. Its live memory read may
+        # block, so recheck document versions after weighting, even on a cache hit.
+        if weight:
+            result = weight(tenant, result)
         valid = live.current(result["sources"])
         return {**result, "sources": [doc for doc in result["sources"] if doc["chunk_id"] in valid]}
 
-    def _search(self, visible, query, mode, limit, snapshot, revisions, debug, live):
+    def _search(self, visible, query, mode, limit, snapshot, revisions, debug, live, debug_weight):
         join = chunks.join(cards)
         cols = [chunks.c.chunk_id, chunks.c.body.label("excerpt"), cards.c.source_id,
                 cards.c.title, cards.c.relative_path, cards.c.document_id, cards.c.fingerprint]
@@ -529,12 +538,6 @@ class RagStore:
         valid = live.current(docs[key] for key in candidates)
         ranking = [key for key in ranking if key in valid]
         leads = [key for key in leads if key in valid]
-        if debug:
-            for name in stages:
-                output[name] = [hit for hit in output[name] if hit["chunk_id"] in valid]
-                for rank, hit in enumerate(output[name], 1):
-                    hit["rank"] = rank
-            output["title_leads"] = leads
         if output["rerank_degraded"]:
             from telemetry import span
             with span("retrieval", "rag.rerank_fallback") as trace:
@@ -551,6 +554,16 @@ class RagStore:
             ranking = [key for key in ranking if relevant(key)]
         ranking = list(dict.fromkeys(leads + ranking))
         output["sources"] = [dict(docs[k]) for k in ranking[:limit]]
+        if debug:
+            if debug_weight and output["sources"] and not output["rerank_degraded"]:
+                output = debug_weight(live.tenant, output)
+                valid = live.current(docs[key] for key in valid)
+                output["sources"] = [hit for hit in output["sources"] if hit["chunk_id"] in valid]
+            for name in stages:
+                output[name] = [hit for hit in output[name] if hit["chunk_id"] in valid]
+                for rank, hit in enumerate(output[name], 1):
+                    hit["rank"] = rank
+            output["title_leads"] = [key for key in leads if key in valid]
         return output
 
 
