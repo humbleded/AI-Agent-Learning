@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import copy_context
+import inspect
 import json
 import logging
 from queue import Empty, SimpleQueue
@@ -181,7 +182,10 @@ def _live(keys, versions):
 
 def _safe_data(keys, versions, data):
     """Filter the whole answer and any follow-up queries derived from earlier tool results."""
-    live = _live(keys, versions)
+    return _filter_data(versions, data, _live(keys, versions))
+
+
+def _filter_data(versions, data, live):
     def retained(cards):
         return [card for card in cards if live.get(card["citation_id"]) == card["source_id"]]
 
@@ -469,6 +473,102 @@ def _produce(user, keys, body, parts, queue):
             queue.put(None)
 
 
+class _EvidenceFrame:
+    """One bounded handoff from a DB worker to the outermost ASGI send."""
+
+    def __init__(self, keys, versions, event, data):
+        self.keys, self.versions, self.event, self.data = keys, versions, event, data
+        self.gate = threading.Lock()
+        self.release = threading.Event()
+        self.replacement = None
+        self.deadline = 0.0
+        self.claimed = False
+        self.transport = None
+
+    def _filtered(self, live):
+        data = _filter_data(self.versions, self.data, live)
+        if data is self.data:
+            return None  # Already encoded, unchanged.
+        return f"event: {self.event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+    def _prepare(self, loop, ready):
+        try:
+            if self.release.is_set():
+                return
+            tenant = self.keys["tenant"]
+            pairs = set(self.versions.values())
+            # Read the filesystem scope before locking; do not borrow another
+            # connection or call an external encoder while holding the transaction.
+            store, allowed = _catalog(self.keys, {source for source, _ in pairs})
+            if self.release.is_set():
+                return
+            with rag.tenant_delivery(store.engine, tenant) as conn:
+                if self.release.is_set():
+                    return
+                if allowed:
+                    manifest = conn.scalar(sa.select(rag.sync_state.c.manifest).where(rag.sync_state.c.tenant == tenant))
+                    if manifest is not None:
+                        allowed = allowed.intersection(manifest)
+                current = store._current_chunks(tenant, pairs, allowed, connection=conn)
+                live = {cid: pair[0] for cid, pair in self.versions.items() if pair in current}
+                self.replacement = self._filtered(live)
+                with self.gate:
+                    self.deadline = time.monotonic() + 0.2
+                try:
+                    loop.call_soon_threadsafe(ready.set)
+                    self.release.wait(0.2)
+                finally:
+                    with self.gate:
+                        self.deadline = 0.0
+                    # Expiry can invalidate an unclaimed offer, but must never let a
+                    # writer overtake a frame between a successful claim and send.
+                    # A blocking send may itself be waiting for a writer. Only use
+                    # that escape once the transport has actually started running.
+                    while self.claimed and not self.release.wait(0.01):
+                        pending = self.transport
+                        if pending is not None and (not inspect.iscoroutine(pending)
+                                or inspect.getcoroutinestate(pending) != inspect.CORO_CREATED):
+                            break
+        except Exception:
+            logging.getLogger("workbench").warning("Studio delivery verification unavailable")
+        finally:
+            if not self.release.is_set() and not loop.is_closed():
+                loop.call_soon_threadsafe(ready.set)
+
+    def _claim(self):
+        # A delayed event loop cannot claim an offer after its DB lock expired.
+        if not self.gate.acquire(blocking=False):
+            return False
+        try:
+            self.claimed = time.monotonic() < self.deadline
+            return self.claimed
+        finally:
+            self.gate.release()
+
+    async def dispatch(self, message, send):
+        loop, ready = asyncio.get_running_loop(), asyncio.Event()
+        loop.run_in_executor(None, self._prepare, loop, ready)
+        try:
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=1.5)
+            except TimeoutError:
+                pass
+            else:
+                if self.replacement is not None:
+                    message = {**message, "body": self.replacement}
+                # This callback only runs once send yields. Check the deadline
+                # after scheduling it, immediately before entering the transport.
+                loop.call_soon(self.release.set)
+                if self._claim():
+                    self.transport = send(message)
+                    return await self.transport
+            self.release.set()
+            await send({**message, "body": self._filtered({})})
+        finally:
+            self.release.set()
+            self.transport = None
+
+
 class DeliveryMiddleware:
     """Prevent HTTP middleware from prefetching the next event while a send is blocked."""
 
@@ -481,7 +581,11 @@ class DeliveryMiddleware:
         sent = scope["studio.sent"] = asyncio.Event()
 
         async def deliver(message):
-            await send(message)
+            frame = scope.pop("studio.frame", None) if message["type"] == "http.response.body" else None
+            if frame is None:
+                await send(message)
+            else:
+                await frame.dispatch(message, send)
             if message["type"] in ("http.response.start", "http.response.body"):
                 sent.set()
 
@@ -509,6 +613,8 @@ def start_stream(request, question, parts, encode):
         _slots.release()
         raise
 
+    scope = getattr(request, "scope", {})
+
     def take():
         try:
             item = queue.get(timeout=1)
@@ -519,10 +625,12 @@ def start_stream(request, question, parts, encode):
         event, data, *bindings = item
         if event in ("retrieval", "final"):
             data = _safe_data(keys, bindings[0], data)
+            if bindings[0] and "studio.sent" in scope:
+                scope["studio.frame"] = _EvidenceFrame(keys, bindings[0], event, data)
         return encode(event, data)
 
     async def events():
-        sent = getattr(request, "scope", {}).get("studio.sent")
+        sent = scope.get("studio.sent")
         first = True
         while True:
             if sent is not None:

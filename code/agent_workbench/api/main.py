@@ -72,8 +72,8 @@ app.include_router(incident_runs.router_for(incident_core, span=telemetry.span))
 app.include_router(telemetry.router)
 install_platform(app)
 app.state.knowledge_core = lambda: knowledge_core()
-app.add_middleware(studio_tasks.DeliveryMiddleware)
 app.add_middleware(telemetry.TraceMiddleware)
+app.add_middleware(studio_tasks.DeliveryMiddleware)
 
 
 @app.exception_handler(practice.PracticeError)

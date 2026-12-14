@@ -1,6 +1,6 @@
 """Live signed routes, ASGI disconnect, races and matching business outcomes."""
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -122,6 +122,26 @@ def studio_scope():
                         (b"content-type", b"application/json")]}
 
 
+async def stream_studio_query(query, send):
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": json.dumps(query).encode(), "more_body": False}
+        await asyncio.Event().wait()
+
+    await asyncio.wait_for(main.app(studio_scope(), receive, send), timeout=15)
+
+
+def studio_event(message):
+    body = message.get("body", b"").decode()
+    if body.startswith("event: "):
+        event, data = body.strip().split("\n", 1)
+        return event.removeprefix("event: "), json.loads(data.removeprefix("data: "))
+
+
 def paused_studio_stream(monkeypatch, query, pause_at, on_pause):
     # The ASGI send callback controls the actual reader. The real background producer
     # must finish committing and queueing the complete answer before the reader resumes.
@@ -134,31 +154,17 @@ def paused_studio_stream(monkeypatch, query, pause_at, on_pause):
         return worker
 
     monkeypatch.setattr(studio_tasks._pool, "submit", record_worker)
-    sent = False
-
-    async def receive():
-        nonlocal sent
-        if not sent:
-            sent = True
-            return {"type": "http.request", "body": json.dumps(query).encode(), "more_body": False}
-        await asyncio.Event().wait()
 
     async def send(message):
-        body = message.get("body", b"").decode()
-        if not body.startswith("event: "):
+        if not (item := studio_event(message)):
             return
-        event, data = body.strip().split("\n", 1)
-        name = event.removeprefix("event: ")
-        events.append((name, json.loads(data.removeprefix("data: "))))
-        if name == pause_at:
+        events.append(item)
+        if item[0] == pause_at:
             worker, = workers
             await asyncio.wrap_future(worker)
             await asyncio.to_thread(on_pause, events[0][1]["id"])
 
-    async def run():
-        await asyncio.wait_for(main.app(studio_scope(), receive, send), timeout=15)
-
-    asyncio.run(run())
+    asyncio.run(stream_studio_query(query, send))
     assert events[0][0] == "task" and events[-1][0] == "final"
     return events
 
@@ -169,6 +175,222 @@ def assert_invalid_result(result):
     report = result["citation_check"]
     assert report["offsets"] == {} and report["coverage"] is None
     assert report["claim_count"] == report["unsupported_count"] == 0
+
+
+def start_document_change(store, action):
+    # A broken delivery lock must fail the test, not hang executor shutdown.
+    finished = Future()
+
+    def write():
+        try:
+            change_document(store, action)
+        except Exception as exc:
+            finished.set_exception(exc)
+        else:
+            finished.set_result(None)
+
+    threading.Thread(target=write, daemon=True).start()
+    return finished
+
+
+def observe_document_commit(monkeypatch):
+    committed = threading.Event()
+    invalidate = rag_v2._deliver
+
+    def after_commit(*args, **kwargs):
+        # RagStore calls invalidation only after the document transaction commits.
+        committed.set()
+        return invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(rag_v2, "_deliver", after_commit)
+    return committed
+
+
+@pytest.mark.parametrize("target", ["retrieval", "final"])
+@pytest.mark.parametrize("action", ["delete", "replace"])
+def test_studio_change_after_encoding_before_asgi_send(studio_document, monkeypatch, target, action):
+    committed = observe_document_commit(monkeypatch)
+    encode = main.sse
+    writers, sent = [], []
+
+    def race_after_encoding(event, data):
+        frame = encode(event, data)
+        if event == target and not writers:
+            assert MARKER in frame
+            writers.append(start_document_change(studio_document, action))
+            assert committed.wait(1)
+        return frame
+
+    async def send(message):
+        already_committed = committed.is_set()
+        if item := studio_event(message):
+            sent.append((*item, already_committed))
+
+    monkeypatch.setattr(main, "sse", race_after_encoding)
+    asyncio.run(stream_studio_query(QUERY, send))
+    writer, = writers
+    writer.result(timeout=3)
+    assert committed.is_set() and sent[-1][0] == "final"
+    assert any(name == target and done for name, _, done in sent)
+    for name, data, already_committed in sent:
+        if already_committed:
+            assert MARKER not in str(data)
+            if name == "final":
+                assert_invalid_result(data)
+    history = client.get(TASKS + "/" + sent[0][1]["id"]).json()
+    assert_invalid_result(history["result"])
+
+
+@pytest.mark.parametrize("consumer", ["slow", "blocked", "cancel"])
+def test_studio_pending_commit_does_not_wait_for_consumer(studio_document, monkeypatch, consumer):
+    # The writer starts inside the final, locked version check. Its transaction
+    # cannot commit before the transport receives this still-authorized frame.
+    encode, check = main.sse, rag_v2.RagStore._current_chunks
+    write = rag_v2._tenant_write
+    committed = observe_document_commit(monkeypatch)
+    encoded, attempted = threading.Event(), threading.Event()
+    writers, delivered = [], []
+
+    def mark_final(event, data):
+        frame = encode(event, data)
+        if event == "final":
+            encoded.set()
+        return frame
+
+    def begin_write(*args, **kwargs):
+        attempted.set()
+        return write(*args, **kwargs)
+
+    def race_after_check(self, *args, **kwargs):
+        current = check(self, *args, **kwargs)
+        if encoded.is_set() and kwargs.get("connection") is not None and not writers:
+            writers.append(start_document_change(studio_document, "delete"))
+            assert attempted.wait(.5)
+            assert not committed.wait(.03)
+        return current
+
+    monkeypatch.setattr(main, "sse", mark_final)
+    monkeypatch.setattr(rag_v2, "_tenant_write", begin_write)
+    monkeypatch.setattr(rag_v2.RagStore, "_current_chunks", race_after_check)
+
+    async def send(message):
+        done = committed.is_set()
+        item = studio_event(message)
+        if not item or item[0] != "final":
+            return
+        delivered.append((done, item[1]))
+        if consumer == "cancel":
+            raise asyncio.CancelledError
+        if consumer == "slow":
+            assert await asyncio.to_thread(committed.wait, 1.5)
+        else:
+            # Simulate a synchronous transport stall, with a hard test deadline.
+            assert committed.wait(1.5)
+
+    try:
+        asyncio.run(stream_studio_query(QUERY, send))
+    except asyncio.CancelledError:
+        assert consumer == "cancel"
+    writer, = writers
+    writer.result(timeout=3)
+    (done, final), = delivered
+    assert not done and MARKER in final["answer"] and not final["refused"]
+    assert committed.is_set()
+
+
+def test_studio_fails_closed_on_busy_sqlite_delivery_lock(studio_document, monkeypatch):
+    # Use a separate database connection, so an in-process mutex alone cannot pass.
+    encode = main.sse
+    blocked, finished = threading.Event(), threading.Event()
+    finals, acquired = [], []
+
+    def hold_database():
+        with studio_document.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            acquired.append(time.monotonic())
+            blocked.set()
+            finished.wait(5)
+
+    def block_after_encoding(event, data):
+        frame = encode(event, data)
+        if event == "final" and not blocked.is_set():
+            assert MARKER in frame
+            threading.Thread(target=hold_database, daemon=True).start()
+            assert blocked.wait(1)
+        return frame
+
+    async def send(message):
+        item = studio_event(message)
+        if item and item[0] == "final":
+            assert time.monotonic() - acquired[0] < 2.5
+            finals.append(item[1])
+            finished.set()
+
+    monkeypatch.setattr(main, "sse", block_after_encoding)
+    try:
+        asyncio.run(stream_studio_query(QUERY, send))
+    finally:
+        finished.set()
+    assert blocked.is_set()
+    final, = finals
+    assert_invalid_result(final)
+    start_document_change(studio_document, "delete").result(timeout=3)
+
+
+def test_studio_writer_cannot_overtake_a_claimed_but_unsent_frame(studio_document, monkeypatch):
+    claim = studio_tasks._EvidenceFrame._claim
+    committed = observe_document_commit(monkeypatch)
+    writers, received = [], []
+
+    def delay_after_claim(frame):
+        offered = claim(frame)
+        if frame.event == "final" and offered:
+            writers.append(start_document_change(studio_document, "delete"))
+            # Simulate preemption after permission was granted but before send starts.
+            committed.wait(.55)
+        return offered
+
+    async def send(message):
+        done = committed.is_set()
+        item = studio_event(message)
+        if item and item[0] == "final":
+            received.append((done, item[1]))
+
+    monkeypatch.setattr(studio_tasks._EvidenceFrame, "_claim", delay_after_claim)
+    asyncio.run(stream_studio_query(QUERY, send))
+    writer, = writers
+    writer.result(timeout=3)
+    (done, result), = received
+    if done:
+        assert_invalid_result(result)
+    else:
+        assert not result["refused"] and MARKER in result["answer"]
+
+
+def test_studio_expired_final_cannot_be_claimed_after_writer_commits(studio_document, monkeypatch):
+    claim = studio_tasks._EvidenceFrame._claim
+    committed = observe_document_commit(monkeypatch)
+    delayed = []
+
+    def delay_final(frame):
+        if frame.event == "final":
+            assert MARKER in frame.data["answer"]
+            writer = start_document_change(studio_document, "delete")
+            # Stall the event loop beyond the 200 ms handoff window. The DB
+            # worker must release the lock independently before we try to claim.
+            time.sleep(.25)
+            writer.result(timeout=2)
+            assert committed.is_set()
+            delayed.append(frame.event)
+        return claim(frame)
+
+    monkeypatch.setattr(studio_tasks._EvidenceFrame, "_claim", delay_final)
+    response = client.post(TASKS + "/stream", json=QUERY)
+    response.raise_for_status()
+    assert delayed == ["final"]
+    final = response.text.split("event: final\ndata: ")[-1]
+    assert MARKER not in final
+    assert_invalid_result(json.loads(final))
 
 
 @pytest.mark.parametrize("mode", ["bm25", "hybrid"])

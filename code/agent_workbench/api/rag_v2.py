@@ -124,6 +124,10 @@ def _visible(tenant, vault_ids):
     return sa.and_(cards.c.tenant == tenant, condition), digest("source-scope-v1", owner, allowed)
 
 
+def _tenant_lock_key(tenant):
+    return int.from_bytes(sha256(("rag:" + tenant).encode()).digest()[:8], signed=True)
+
+
 @contextmanager
 def _tenant_write(engine, tenant):
     # Acquire the database lock before counting, including when the tenant has no rows yet.
@@ -131,11 +135,38 @@ def _tenant_write(engine, tenant):
     postgres = engine.dialect.name == "postgresql"
     with (nullcontext() if postgres else engine.workbench_write_lock), engine.begin() as conn:
         if postgres:
-            key = int.from_bytes(sha256(("rag:" + tenant).encode()).digest()[:8], signed=True)
-            conn.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+            conn.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": _tenant_lock_key(tenant)})
         else:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
         yield conn
+
+
+@contextmanager
+def tenant_delivery(engine, tenant):
+    """Serialize the final version read and dispatch with catalog commits, not network I/O."""
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL lock_timeout = '250ms'")
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '800ms'")
+            conn.execute(sa.text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": _tenant_lock_key(tenant)})
+            yield conn
+        return
+    # SQLite has no per-tenant shared advisory lock. BEGIN IMMEDIATE excludes
+    # writers even in WAL mode; the process lock also protects :memory:.
+    if not engine.workbench_write_lock.acquire(timeout=0.25):
+        raise TimeoutError("catalog busy")
+    try:
+        with engine.connect() as conn:
+            previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+            try:
+                conn.exec_driver_sql("PRAGMA busy_timeout=250")
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                yield conn
+            finally:
+                conn.rollback()
+                conn.exec_driver_sql(f"PRAGMA busy_timeout={int(previous)}")
+    finally:
+        engine.workbench_write_lock.release()
 
 
 def _enqueue_invalidation(conn, tenant):
@@ -290,13 +321,15 @@ class RagStore:
                     raise ValueError("knowledge_index_limit")
                 yield row
 
-    def _current_chunks(self, tenant, versions, vault_ids):
+    def _current_chunks(self, tenant, versions, vault_ids, *, connection=None):
         # chunk_id incorporates the entire document fingerprint. Each check uses
         # a fresh transaction and the tenant/chunk index, with no lock over provider I/O.
         pair = (cards.c.source_id, chunks.c.chunk_id)
         stmt = sa.select(*pair).select_from(chunks.join(cards)).where(
             _visible(tenant, vault_ids)[0], chunks.c.tenant == tenant,
             chunks.c.chunk_id.in_([key for _, key in versions]))
+        if connection is not None:
+            return set(map(tuple, connection.execute(stmt))).intersection(versions)
         with self.engine.connect() as conn:
             return set(map(tuple, conn.execute(stmt))).intersection(versions)
 
