@@ -12,12 +12,14 @@ import time
 from typing import Annotated, Literal
 import uuid
 
+import sqlalchemy as sa
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from platform_auth import principal
 from platform_storage import database
+import rag_v2 as rag
 import telemetry
 
 router = APIRouter(prefix="/api/studio/tasks")
@@ -124,7 +126,104 @@ class TaskSnapshot(StudioFields):
 
 def _owner(request):
     user = principal(request)
-    return {"tenant": user.tenant, "owner": user.username}
+    app = getattr(request, "scope", {}).get("app")
+    get_core = getattr(getattr(app, "state", None), "knowledge_core", None)
+    return {"tenant": user.tenant, "owner": user.username, "_core": get_core}
+
+
+def _catalog(keys, identifiers):
+    tenant = keys["tenant"]
+    store = rag.get_store(offline_only=True)
+    core = keys.get("_core")
+    allowed = core().visible_vault_ids(store, tenant, identifiers=identifiers) if core else ()
+    return store, allowed
+
+
+def _cards(task):
+    return [*task.get("sources", []), *(task.get("result") or {}).get("sources", [])]
+
+
+def _resolve_versions(keys, task):
+    """Legacy/browser cards carry no trusted version. Match all displayed fields on the server."""
+    cards = _cards(task)
+    if not cards:
+        return {}
+    identifiers = {card["source_id"] for card in cards}
+    store, allowed = _catalog(keys, identifiers)
+    visible, _ = rag._visible(keys["tenant"], allowed)
+    docs, chunks = rag.cards, rag.chunks
+    stmt = (sa.select(docs.c.source_id, docs.c.title, docs.c.relative_path, chunks.c.body, chunks.c.chunk_id)
+            .select_from(chunks.join(docs)).where(visible, docs.c.source_id.in_(identifiers),
+                                                  chunks.c.body.in_({card["excerpt"] for card in cards})))
+    with store.engine.connect() as conn:
+        matches = {tuple(row[:4]): row.chunk_id for row in conn.execute(stmt)}
+    versions = {}
+    for card in cards:
+        fields = tuple(card[key] for key in ("source_id", "title", "relative_path", "excerpt"))
+        cid = card["citation_id"]
+        pair = (card["source_id"], matches.get(fields, ""))
+        versions[cid] = pair if versions.get(cid, pair) == pair else ("", "")
+    return versions
+
+
+def _live(keys, versions):
+    if not versions:
+        return {}
+    try:
+        pairs = {tuple(pair) for pair in versions.values()}
+        store, allowed = _catalog(keys, {source for source, _ in pairs})
+        current = store._current_chunks(keys["tenant"], pairs, allowed)
+        return {cid: pair[0] for cid, pair in versions.items() if tuple(pair) in current}
+    except Exception:
+        # Unavailable dependencies must never fall back to an unchecked historical answer.
+        return {}
+
+
+def _safe_data(keys, versions, data):
+    """Filter the whole answer and any follow-up queries derived from earlier tool results."""
+    live = _live(keys, versions)
+    def retained(cards):
+        return [card for card in cards if live.get(card["citation_id"]) == card["source_id"]]
+
+    cards = _cards(data)
+    if len(live) == len(versions) and len(retained(cards)) == len(cards):
+        return data
+    safe = {**data, "sources": retained(data.get("sources", []))}
+    if "query" in safe:
+        safe["query"] = ""
+    if "steps" in safe:
+        safe["steps"] = [{k: v for k, v in step.items() if k != "query"} for step in safe["steps"]]
+    result = safe if "answer" in safe else safe.get("result")
+    if result:
+        notice = "资料已变化或当前无法核对，请重新查询。"
+        offsets = (result.get("citation_check") or {}).get("offsets", {})
+        refusal = {**result, "sources": retained(result["sources"]), "refused": True,
+                   "answer": notice, "reason_code": "INVALID_CITATIONS", "next_step": notice,
+                   "citation_check": {"claim_count": 0, "unsupported_count": 0, "coverage": None,
+                                      "warnings": [notice], "offsets": {k: v for k, v in offsets.items() if k in live}}}
+        if result is safe:
+            return refusal
+        safe["result"] = refusal
+    return safe
+
+
+def _record_versions(conn, keys, versions):
+    conn.execute("""INSERT INTO studio_evidence(task_id,versions_json) VALUES (?,?)
+                    ON CONFLICT(task_id) DO UPDATE SET versions_json=excluded.versions_json""",
+                 (keys["id"], json.dumps(versions)))
+
+
+def _history(conn, keys):
+    task = _detail(conn, keys)
+    row = conn.execute("SELECT versions_json FROM studio_evidence WHERE task_id=:id", keys).fetchone()
+    return task, json.loads(row[0]) if row else None
+
+
+def _view(keys, task, versions):
+    # Resolve old records on read only, after the SQLite transaction has closed.
+    if versions is None:
+        versions = _resolve_versions(keys, task)
+    return _safe_data(keys, versions, task)
 
 
 def _detail(conn, keys):
@@ -161,9 +260,11 @@ def list_tasks(request: Request):
 
 @router.get("/{task_id}")
 def read_task(task_id: str, request: Request):
+    keys = {**_owner(request), "id": task_id}
     with database() as conn:
         _expire(conn)
-        return _detail(conn, {**_owner(request), "id": task_id})
+        task, versions = _history(conn, keys)
+    return _view(keys, task, versions)
 
 
 @router.post("", status_code=201)
@@ -172,6 +273,9 @@ def create_task(body: TaskSnapshot, request: Request):
 
 
 def _create(body, owner, trace_id=None):
+    snapshot = body.model_dump(exclude_unset=True)
+    versions = _resolve_versions(owner, snapshot)
+    body = TaskSnapshot.model_validate(_safe_data(owner, versions, snapshot))
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _expire(conn)
@@ -184,25 +288,32 @@ def _create(body, owner, trace_id=None):
         if trace_id:
             conn.execute("INSERT INTO studio_runs(task_id,trace_id,deadline) VALUES (?,?,?)",
                          (keys["id"], trace_id, int(time.time()) + RUN_SECONDS))
+        _record_versions(conn, keys, versions)
         # Never evict an active producer. Free a slot from the oldest finished or legacy records.
         conn.execute("""
             DELETE FROM studio_tasks WHERE id IN (
                 SELECT id FROM studio_tasks WHERE tenant=:tenant AND owner=:owner
                 ORDER BY (status='running' AND id IN (SELECT task_id FROM studio_runs)) DESC,
                          updated_at DESC LIMIT -1 OFFSET :limit)""", {**owner, "limit": HISTORY_LIMIT})
-        return _detail(conn, keys)
+        task = _detail(conn, keys)
+    return _view(keys, task, versions)
 
 
 @router.put("/{task_id}")
 def update_task(task_id: str, body: TaskSnapshot, request: Request):
     owner = _owner(request)
+    snapshot = body.model_dump(exclude_unset=True)
+    versions = _resolve_versions(owner, snapshot)
+    body = TaskSnapshot.model_validate(_safe_data(owner, versions, snapshot))
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         keys = {**owner, "id": task_id, "now": _write_time(conn, owner)}
         if _detail(conn, keys).get("trace_id"):
             raise HTTPException(409, "服务端执行的任务不能由浏览器改写。")
         _update(conn, keys, body)
-        return _detail(conn, keys)
+        _record_versions(conn, keys, versions)
+        task = _detail(conn, keys)
+    return _view(keys, task, versions)
 
 
 @router.delete("/{task_id}", status_code=204)
@@ -274,7 +385,8 @@ def cancel(task_id: str, request: Request):
                         WHERE tenant=:tenant AND owner=:owner AND id=:id""",
                      {**keys, "now": _write_time(conn, keys)})
         telemetry.trace_outcome("cancelled", task_id=task_id)
-        return _detail(conn, keys)
+        task, versions = _history(conn, keys)
+    return _view(keys, task, versions)
 
 
 def _apply(snapshot, event, data):
@@ -297,6 +409,8 @@ def _apply(snapshot, event, data):
 
 
 def _persist(keys, body):
+    versions = keys.get("_versions", {})
+    body = TaskSnapshot.model_validate(_safe_data(keys, versions, body.model_dump(exclude_unset=True)))
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _expire(conn)
@@ -305,18 +419,21 @@ def _persist(keys, body):
         if not row or row[0] != "running":
             return row[0] if row else "cancelled"
         _update(conn, {**keys, "now": _write_time(conn, keys)}, body)
+        _record_versions(conn, keys, versions)
     return "saved"
 
 
 def _produce(user, keys, body, parts, queue):
+    versions = {}
     try:
         for part in parts:
             event, data = part["event"], part["data"]
+            versions.update(getattr(part, "versions", {}))
             # Build a fresh snapshot so a malformed event cannot poison the last good state.
             snapshot = body.model_dump(exclude_unset=True)
             _apply(snapshot, event, data)
             updated = TaskSnapshot.model_validate(snapshot)
-            state = _persist(keys, updated)
+            state = _persist({**keys, "_versions": versions}, updated)
             if state == "cancelled":
                 telemetry.trace_outcome("cancelled")
                 queue.put(("cancelled", {}))
@@ -325,15 +442,16 @@ def _produce(user, keys, body, parts, queue):
                 raise RuntimeError("execution_expired")
             body = updated
             telemetry.knowledge_event(event, data)
-            queue.put((event, data))
+            queue.put((event, data, versions.copy()))
             if event in ("final", "error"):
                 return
         raise RuntimeError("incomplete_stream")
     except Exception:
         failure = {"code": "STUDIO_FAILED", "message": "任务执行中断。", "next_step": "请刷新任务列表后重试。"}
         try:
-            state = _persist(keys, body.model_copy(update={"status": "error", "error": failure["message"],
-                                                          "error_next_step": failure["next_step"]}))
+            failed = body.model_copy(update={"status": "error", "error": failure["message"],
+                                             "error_next_step": failure["next_step"]})
+            state = _persist({**keys, "_versions": versions}, failed)
             if state == "cancelled":
                 telemetry.trace_outcome("cancelled")
                 queue.put(("cancelled", {}))
@@ -349,6 +467,25 @@ def _produce(user, keys, body, parts, queue):
         finally:
             _slots.release()
             queue.put(None)
+
+
+class DeliveryMiddleware:
+    """Prevent HTTP middleware from prefetching the next event while a send is blocked."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].rstrip("/").endswith("/api/studio/tasks/stream"):
+            return await self.app(scope, receive, send)
+        sent = scope["studio.sent"] = asyncio.Event()
+
+        async def deliver(message):
+            await send(message)
+            if message["type"] in ("http.response.start", "http.response.body"):
+                sent.set()
+
+        await self.app(scope, receive, deliver)
 
 
 def start_stream(request, question, parts, encode):
@@ -372,17 +509,33 @@ def start_stream(request, question, parts, encode):
         _slots.release()
         raise
 
-    def events():
-        yield encode("task", {"id": task["id"], "updated_at": task["updated_at"]})
+    def take():
+        try:
+            item = queue.get(timeout=1)
+        except Empty:
+            return ": keep-alive\n\n"
+        if item is None:
+            return None
+        event, data, *bindings = item
+        if event in ("retrieval", "final"):
+            data = _safe_data(keys, bindings[0], data)
+        return encode(event, data)
+
+    async def events():
+        sent = getattr(request, "scope", {}).get("studio.sent")
+        first = True
         while True:
-            try:
-                item = queue.get(timeout=1)
-            except Empty:
-                yield ": keep-alive\n\n"
+            if sent is not None:
+                await sent.wait()
+                sent.clear()
+            if first:
+                first = False
+                yield encode("task", {"id": task["id"], "updated_at": task["updated_at"]})
                 continue
-            if item is None:
+            chunk = await asyncio.to_thread(take)
+            if chunk is None:
                 return
-            yield encode(*item)
+            yield chunk
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={
         "X-Task-Id": task["id"], "Cache-Control": "no-store", "X-Accel-Buffering": "no"})

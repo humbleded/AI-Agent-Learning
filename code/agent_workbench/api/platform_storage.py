@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS studio_runs(
  task_id TEXT PRIMARY KEY REFERENCES studio_tasks(id) ON DELETE CASCADE,
  trace_id TEXT NOT NULL, deadline INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS studio_deadlines ON studio_runs(deadline);
+CREATE TABLE IF NOT EXISTS studio_evidence(
+ task_id TEXT PRIMARY KEY REFERENCES studio_tasks(id) ON DELETE CASCADE,
+ versions_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS security_accounts(
  username TEXT PRIMARY KEY, tenant TEXT NOT NULL, role TEXT NOT NULL,
  credential_tag TEXT NOT NULL, token_version INTEGER NOT NULL, session_version TEXT NOT NULL);

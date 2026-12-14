@@ -163,6 +163,15 @@ async function refreshStatus() {
 async function loadTasks() {
   if (isGuest.value || historyLoading.value) return;
   const {signal} = session;
+  // Source changes do not advance the studio task timestamp. Hide the last
+  // response while revalidating it, including when the refresh fails.
+  const previous = activeTask.value;
+  if (previous && !previous.busy && !previous.saveError) {
+    selectionVersion++;
+    detailLoading.value = false;
+    clearSource();
+    previous.data = undefined;
+  }
   historyLoading.value = true;
   historyError.value = "";
   try {
@@ -188,7 +197,8 @@ async function loadTasks() {
     }
     tasks.value = [...keep, ...incoming.values()].sort((a, b) => b.updated_at - a.updated_at);
     if (activeTaskId.value && !activeTask.value) newSession();
-    else if (activeTask.value && !activeTask.value.data) await selectTask(activeTask.value.id);
+    else if (activeTask.value && !activeTask.value.data && !detailLoading.value)
+      await selectTask(activeTask.value.id, activeTask.value.id === previous?.id);
   } catch (cause) {
     if (!signal.aborted) historyError.value = messageFor(cause, "历史任务暂时无法读取，请重试。");
   } finally {
@@ -196,17 +206,18 @@ async function loadTasks() {
   }
 }
 
-async function selectTask(id: string) {
+async function selectTask(id: string, preserveDraft = false) {
   const task = tasks.value.find(item => item.id === id);
   if (!task) return;
   const version = ++selectionVersion;
   const {signal} = session;
   clearSource();
   activeTaskId.value = id;
-  question.value = task.data?.question ?? "";
+  if (!preserveDraft) question.value = task.data?.question ?? "";
   historyError.value = "";
   detailLoading.value = false;
   if (isGuest.value || task.busy || task.saveError) return;
+  task.data = undefined;
   detailLoading.value = true;
   try {
     const detail = await getJson<TaskSummary & TaskData>(tasksUrl + "/" + encodeURIComponent(id), {signal});
@@ -216,7 +227,7 @@ async function selectTask(id: string) {
     task.updated_at = detail.updated_at;
     task.data = detail;
     task.managed = !!detail.trace_id;
-    question.value = detail.question;
+    if (!preserveDraft) question.value = detail.question;
   } catch (cause) {
     if (version === selectionVersion && !signal.aborted)
       historyError.value = messageFor(cause, "任务详情暂时无法读取，请重试。");
@@ -353,6 +364,10 @@ async function ask() {
       } else if (event === "final") {
         data.result = value as KnowledgeResult;
         data.sources = data.result.sources;
+        if (data.result.reason_code === "INVALID_CITATIONS") {
+          // A follow-up query can itself contain an excerpt from a withdrawn document.
+          for (const step of data.steps) delete step.query;
+        }
         if (task.id === activeTaskId.value && selectedSource.value) {
           const selected = selectedSource.value;
           const final = data.sources.find(item => item.source_id === selected.source_id && item.citation_id === selected.citation_id);

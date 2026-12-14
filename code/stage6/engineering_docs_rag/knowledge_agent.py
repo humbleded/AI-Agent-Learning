@@ -645,6 +645,14 @@ def _public_cards(sources):
     return [{k: v for k, v in card.items() if k != "chunk_id"} for card in sources]
 
 
+class _EvidenceEvent(dict):
+    """Keep full tool-history dependencies in-process, outside the public SSE payload."""
+
+    def __init__(self, event, data, sources):
+        super().__init__(event=event, data=data)
+        self.versions = {s["citation_id"]: (s["source_id"], s["chunk_id"]) for s in sources}
+
+
 def _final_evidence(retriever, sources, answer, reason, report, next_step, *, changed=False):
     # A previous SSE yield may have paused this generator. Do not reuse its cards,
     # even if their offsets were valid at the time of verification.
@@ -836,13 +844,13 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
                         answer.append("原文摘录：" + " ".join(quote.split())[:240] + " [" + card["citation_id"] + "]")
                     checked, reason, report = verify_answer("\n".join(answer), cards, retriever, extractive=True)
                 current = _current_sources(retriever, cards, report["offsets"])
-                yield {"event": "retrieval", "data": {"query": redact_paths(question), "sources": _public_cards(current), "search_count": 1,
-                                                        **rerank_status(retriever)}}
+                yield _EvidenceEvent("retrieval", {"query": redact_paths(question), "sources": _public_cards(current),
+                                                    "search_count": 1, **rerank_status(retriever)}, cards)
                 evidence = _final_evidence(retriever, current, checked, reason, report,
                                            "请换用资料中的关键词。" if reason else "", changed=len(current) != len(cards))
-                yield {"event": "final", "data": {**evidence, "search_count": 1, "answer_provider": "local:extractive",
-                        "mode": mode, "model_calls": 0, "tokens": 0, **rerank_status(retriever),
-                        **memory_receipt(memory_context)}}
+                yield _EvidenceEvent("final", {**evidence, "search_count": 1, "answer_provider": "local:extractive",
+                                     "mode": mode, "model_calls": 0, "tokens": 0, **rerank_status(retriever),
+                                     **memory_receipt(memory_context)}, cards)
                 return
             try:
                 model = create_model()
@@ -863,16 +871,17 @@ def stream_knowledge(question: str, *, tenant=None, mode="hybrid", memory_contex
                             ids = {card["chunk_id"] for card in current}
                             cards = [card for card in run["sources"] if card["chunk_id"] in ids]
                             query = run["query"] if len(current) == len(state["sources"]) else ""
-                            yield {"event": "retrieval", "data": {**run, "query": query, "sources": _public_cards(cards)}}
+                            yield _EvidenceEvent("retrieval", {**run, "query": query, "sources": _public_cards(cards)},
+                                                 state["sources"])
                     elif node == "agent" and not state["source_changed"]:
                         label = "模型已选择搜索词，准备检索资料" if state["messages"][-1].tool_calls else "模型已根据资料生成候选回答，正在检查引用"
                         yield {"event": "step", "data": {"node": node, "label": label}}
                     elif node == "finish":
                         evidence = _final_evidence(retriever, state["sources"], state["answer"], state["reason_code"],
                                                    state["citation_check"], state["next_step"], changed=state["source_changed"])
-                        yield {"event": "final", "data": {**evidence, "search_count": state["searches"],
-                                                         "mode": mode, "answer_provider": getattr(model, "model_name", ANSWER_MODEL),
-                                                         "model_calls": sum(isinstance(m, AIMessage) for m in state["messages"]),
-                                                         **rerank_status(retriever), **memory_receipt(memory_context)}}
+                        yield _EvidenceEvent("final", {**evidence, "search_count": state["searches"],
+                                             "mode": mode, "answer_provider": getattr(model, "model_name", ANSWER_MODEL),
+                                             "model_calls": sum(isinstance(m, AIMessage) for m in state["messages"]),
+                                             **rerank_status(retriever), **memory_receipt(memory_context)}, state["sources"])
     except Exception as cause:
         yield {"event": "error", "data": failure_data(cause)}

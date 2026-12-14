@@ -7,13 +7,16 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 import pytest
 
 import incident_runs
 import main
 import platform_auth
+import platform_cache
 from platform_storage import database
 import rag_v2
 import studio_tasks
@@ -25,6 +28,7 @@ TASKS = "/api/studio/tasks"
 TRACE = "/api/observability/traces/"
 QUERY = {"question": "Sirius 配置端口", "mode": "bm25"}
 ANSWER = {"answer": "示例答案", "refused": False, "sources": [], "search_count": 1}
+MARKER = "SIRIUS_OLD_PORT"
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +74,225 @@ def test_signed_stream_restores_real_answer_with_links_and_protects_terminal(own
         assert client.get("/api/observability/metrics", headers=headers).json()["first_token_count"] == 0
 
 
+@pytest.fixture
+def studio_document(owner_client, monkeypatch):
+    monkeypatch.setenv("WORKBENCH_VAULT_TENANT", "other-team")
+    store = rag_v2.get_store()
+    store.put_text("demo-team", "sirius", "Sirius", f"Sirius 配置端口为 7410。{MARKER}")
+    return store
+
+
+def change_document(store, action):
+    if action == "delete":
+        assert store.delete("demo-team", "sirius")
+    elif action == "replace":
+        store.put_text("demo-team", "sirius", "Sirius", "Sirius 配置端口已更新为 7420。")
+
+
+def cached_studio_query(store, monkeypatch, mode, provider, *, followup=False):
+    if provider == "model":
+        core = main.knowledge_core()
+        model = Mock(model_name="fixture-model")
+        queries = [QUERY["question"], MARKER] if followup else [QUERY["question"]]
+        searches = [AIMessage(content="", tool_calls=[{"id": f"q{i}", "name": "search_knowledge",
+                                                        "args": {"query": query}}])
+                    for i, query in enumerate(queries)]
+        model.bind_tools.return_value.invoke.side_effect = searches + [AIMessage(content=f"端口标记为 {MARKER}。[K1]")]
+        monkeypatch.setattr(core, "answer_provider", lambda _: model.model_name)
+        monkeypatch.setattr(core, "create_model", lambda: model)
+    assert MARKER in str(store.search("demo-team", QUERY["question"], mode))
+    cache = platform_cache.backend()
+    read = cache.get
+    hits = []
+
+    def observe(key):
+        raw = read(key)
+        if key.startswith("wb:v2:retrieval:") and raw and MARKER in raw:
+            hits.append(key)
+        return raw
+
+    monkeypatch.setattr(cache, "get", observe)
+    return hits
+
+
+def studio_scope():
+    return {"type": "http", "http_version": "1.1", "server": ("test", 80), "client": ("localhost", 0),
+            "scheme": "http", "method": "POST", "path": TASKS + "/stream", "query_string": b"",
+            "headers": [(b"authorization", client.headers["authorization"].encode()),
+                        (b"content-type", b"application/json")]}
+
+
+def paused_studio_stream(monkeypatch, query, pause_at, on_pause):
+    # The ASGI send callback controls the actual reader. The real background producer
+    # must finish committing and queueing the complete answer before the reader resumes.
+    submit = studio_tasks._pool.submit
+    workers, events = [], []
+
+    def record_worker(*args, **kwargs):
+        worker = submit(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(studio_tasks._pool, "submit", record_worker)
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": json.dumps(query).encode(), "more_body": False}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        body = message.get("body", b"").decode()
+        if not body.startswith("event: "):
+            return
+        event, data = body.strip().split("\n", 1)
+        name = event.removeprefix("event: ")
+        events.append((name, json.loads(data.removeprefix("data: "))))
+        if name == pause_at:
+            worker, = workers
+            await asyncio.wrap_future(worker)
+            await asyncio.to_thread(on_pause, events[0][1]["id"])
+
+    async def run():
+        await asyncio.wait_for(main.app(studio_scope(), receive, send), timeout=15)
+
+    asyncio.run(run())
+    assert events[0][0] == "task" and events[-1][0] == "final"
+    return events
+
+
+def assert_invalid_result(result):
+    assert result["refused"] and result["reason_code"] == "INVALID_CITATIONS"
+    assert result["sources"] == [] and MARKER not in str(result)
+    report = result["citation_check"]
+    assert report["offsets"] == {} and report["coverage"] is None
+    assert report["claim_count"] == report["unsupported_count"] == 0
+
+
+@pytest.mark.parametrize("mode", ["bm25", "hybrid"])
+@pytest.mark.parametrize("provider", ["local", "model"])
+@pytest.mark.parametrize("action", ["delete", "replace", "unchanged"])
+def test_studio_rechecks_enqueued_results_on_delivery_and_history(studio_document, monkeypatch, mode, provider, action):
+    hits = cached_studio_query(studio_document, monkeypatch, mode, provider)
+
+    def revoke_after_commit(task_id):
+        with database() as conn:
+            row = conn.execute("SELECT status, result_json FROM studio_tasks WHERE id=?", (task_id,)).fetchone()
+        assert row[0] == "completed" and MARKER in row[1]
+        assert hits
+        change_document(studio_document, action)
+
+    events = paused_studio_stream(monkeypatch, {**QUERY, "mode": mode}, "task", revoke_after_commit)
+    assert any(name == "retrieval" for name, _ in events)
+    final = events[-1][1]
+    history = client.get(TASKS + "/" + events[0][1]["id"]).json()
+    assert history["status"] == "completed"
+    for payload in (events, history):
+        assert "chunk_id" not in str(payload) and "versions" not in str(payload)
+    if action == "unchanged":
+        assert not final["refused"] and MARKER in final["answer"]
+        assert final["model_calls"] == (2 if provider == "model" else 0)
+        assert final["citation_check"]["offsets"] == {"K1": 0}
+        assert history["result"] == final and history["sources"] == final["sources"]
+    else:
+        assert MARKER not in str(events)
+        assert_invalid_result(final)
+        assert MARKER not in str(history) and history["sources"] == []
+        assert_invalid_result(history["result"])
+
+
+@pytest.mark.parametrize("provider", ["local", "model"])
+def test_studio_rechecks_final_after_retrieval_was_already_sent(studio_document, monkeypatch, provider):
+    hits = cached_studio_query(studio_document, monkeypatch, "bm25", provider)
+    events = paused_studio_stream(monkeypatch, QUERY, "retrieval", lambda _: change_document(studio_document, "delete"))
+    sent = next(i for i, (name, _) in enumerate(events) if name == "retrieval")
+    assert hits and MARKER in str(events[sent])
+    assert MARKER not in str(events[sent + 1:])
+    assert_invalid_result(events[-1][1])
+
+
+def test_studio_revoked_derived_search_term_hidden_in_queued_events_and_history(studio_document, monkeypatch):
+    hits = cached_studio_query(studio_document, monkeypatch, "bm25", "model", followup=True)
+    events = paused_studio_stream(monkeypatch, QUERY, "task", lambda _: change_document(studio_document, "replace"))
+    assert hits and events[-1][1]["search_count"] == 2
+    assert MARKER not in str(events)
+    assert_invalid_result(events[-1][1])
+    history = client.get(TASKS + "/" + events[0][1]["id"]).json()
+    assert MARKER not in str(history)
+    assert_invalid_result(history["result"])
+
+
+@pytest.mark.parametrize("action", ["delete", "replace"])
+def test_studio_rechecks_before_persisting_completed_answer(studio_document, monkeypatch, action):
+    persist = studio_tasks._persist
+    revoked = []
+
+    def before_write(keys, body):
+        if body.status == "completed" and not revoked:
+            assert MARKER in body.result.answer
+            change_document(studio_document, action)
+            revoked.append(keys["id"])
+        return persist(keys, body)
+
+    monkeypatch.setattr(studio_tasks, "_persist", before_write)
+    response = client.post(TASKS + "/stream", json=QUERY)
+    response.raise_for_status()
+    assert revoked == [response.headers["x-task-id"]]
+    with database() as conn:
+        row = conn.execute("SELECT result_json, sources_json FROM studio_tasks WHERE id=?", revoked).fetchone()
+    assert MARKER not in row[0] + row[1]
+    assert_invalid_result(json.loads(row[0]))
+    final = response.text.split("event: final\ndata: ")[-1]
+    assert_invalid_result(json.loads(final))
+
+
+@pytest.mark.parametrize("saved_by", ["server", "browser"])
+def test_studio_history_checks_entire_version_even_when_excerpt_is_unchanged(studio_document, saved_by):
+    response = client.post(TASKS + "/stream", json=QUERY)
+    url = TASKS + "/" + response.headers["x-task-id"]
+    detail = client.get(url).json()
+    if saved_by == "browser":
+        body = {k: detail[k] for k in ("title", "question", "status", "sources", "result", "steps")}
+        saved = client.post(TASKS, json=body)
+        saved.raise_for_status()
+        url = TASKS + "/" + saved.json()["id"]
+    previous = client.get(url).json()["result"]
+    assert not previous["refused"] and MARKER in previous["answer"]
+    source, = previous["sources"]
+    parts = [source["excerpt"], "新版附录，正文片段完全保留。"]
+    assert studio_document.put_parts("demo-team", "sirius", "Sirius", "\n".join(parts), parts) == source["source_id"]
+    history = client.get(url).json()
+    assert history["status"] == "completed" and history["sources"] == []
+    assert MARKER not in str(history)
+    assert_invalid_result(history["result"])
+
+
+@pytest.mark.parametrize("changed", ["source_id", "title", "relative_path", "excerpt"])
+def test_studio_legacy_history_requires_all_original_source_fields(studio_document, changed):
+    response = client.post(TASKS + "/stream", json=QUERY)
+    assert MARKER in response.text
+    # Recreate a pre-upgrade snapshot with no corresponding version record.
+    with database() as conn:
+        conn.execute("""
+            INSERT INTO studio_tasks(id,tenant,owner,title,question,status,result_json,sources_json,steps_json,
+                                     created_at,updated_at)
+            SELECT 'legacy',tenant,owner,title,question,status,result_json,sources_json,steps_json,created_at,updated_at
+            FROM studio_tasks WHERE id=?
+        """, (response.headers["x-task-id"],))
+    before = client.get(TASKS + "/legacy").json()
+    assert not before["result"]["refused"] and MARKER in before["result"]["answer"]
+    old, = before["sources"]
+    current = {**old, changed: "new-" + old[changed]}
+    studio_document.put_parts("demo-team", "sirius", current["title"], current["excerpt"], [current["excerpt"]],
+                              relative_path=current["relative_path"], source_id=current["source_id"])
+    legacy = client.get(TASKS + "/legacy").json()
+    assert legacy["status"] == "completed" and legacy["sources"] == []
+    assert MARKER not in str(legacy)
+    assert_invalid_result(legacy["result"])
+
+
 def delayed_core(monkeypatch, release):
     def parts(*args, **kwargs):
         yield {"event": "step", "data": {"node": "index", "label": "preparing"}}
@@ -84,12 +307,7 @@ def test_disconnect_after_headers_cannot_leave_studio_running(owner_client, monk
     headers = {}
 
     async def disconnect():
-        path = TASKS + "/stream"
         started = asyncio.Event()
-        scope = {"type": "http", "http_version": "1.1", "server": ("test", 80), "client": ("localhost", 0),
-                 "scheme": "http", "method": "POST", "path": path, "query_string": b"",
-                 "headers": [(b"authorization", client.headers["authorization"].encode()),
-                             (b"content-type", b"application/json")]}
         sent = False
 
         async def receive():
@@ -105,7 +323,7 @@ def test_disconnect_after_headers_cannot_leave_studio_running(owner_client, monk
                 headers.update(dict(message["headers"]))
                 started.set()
 
-        await asyncio.wait_for(main.app(scope, receive, send), timeout=5)
+        await asyncio.wait_for(main.app(studio_scope(), receive, send), timeout=5)
 
     try:
         asyncio.run(disconnect())

@@ -123,6 +123,59 @@ test('signed-in tasks reload with answer, steps and citations and a second user 
   assert.deepEqual(calls.filter(([owner]) => owner === 'bob'), [['bob', 'GET', taskPath]])
 })
 
+test('an invalid final drops earlier model search terms but keeps the submitted question and valid sources', async t => {
+  const valid = {...card, citation_id: 'K2', source_id: 'other', excerpt: '有效片段'}
+  browser(t, path => {
+    if (path === taskPath) return Response.json({items: [], server_stream: true})
+    assert.equal(path, taskPath + '/stream')
+    return new Response(frame('retrieval', {query: '原提问', search_count: 1, sources: [card]})
+      + frame('retrieval', {query: card.excerpt, search_count: 2, sources: [valid]})
+      + frame('final', {refused: true, reason_code: 'INVALID_CITATIONS', answer: '请重新查询', search_count: 2, sources: [valid]}),
+    {headers: {'x-task-id': 'paused'}})
+  })
+  user.value = alice
+  await studio.loadTasks()
+  await ask('原提问')
+  assert.equal(studio.submittedQuestion.value, '原提问')
+  assert.deepEqual(studio.sources.value, [valid])
+  assert.equal(studio.steps.value.length, 2)
+  assert.ok(studio.steps.value.every(step => !step.query))
+  assert.doesNotMatch(JSON.stringify(studio.activeTask.value.data), /8000/)
+})
+
+test('reopening the studio rechecks an unchanged task before displaying its cached answer', async t => {
+  const row = {id: 't1', status: 'completed', title: '端口', updated_at: 123}
+  const detail = {...row, question: row.title, steps: [], sources: [card],
+    result: {answer: card.excerpt, refused: false, sources: [card], search_count: 1}}
+  let reads = 0
+  browser(t, path => {
+    if (path === taskPath) return Response.json({items: [row], server_stream: true})
+    if (path === '/api/knowledge/source/source-one') return Response.json({...card, content: card.excerpt})
+    assert.equal(path, taskPath + '/t1')
+    if (++reads === 1) return Response.json(detail)
+    if (reads === 2) throw new Error('离线')
+    return Response.json({...detail, sources: [], result: {answer: '资料已变化', reason_code: 'INVALID_CITATIONS', refused: true, sources: []}})
+  })
+  user.value = alice
+  await studio.loadTasks()
+  await studio.selectTask(row.id)
+  await studio.selectSource(card)
+  assert.equal(studio.sourceDetail.value.content, card.excerpt)
+  assert.equal(studio.result.value.answer, card.excerpt)
+  studio.question.value = '未提交的草稿'
+  const reloading = studio.loadTasks()
+  assert.equal(studio.result.value, null)
+  assert.equal(studio.sourceDetail.value, null)
+  await reloading
+  assert.ok(studio.historyError.value)
+  assert.equal(studio.result.value, null)
+  await studio.loadTasks()
+  assert.equal(studio.result.value.reason_code, 'INVALID_CITATIONS')
+  assert.deepEqual(studio.sources.value, [])
+  assert.equal(studio.question.value, '未提交的草稿')
+  assert.equal(reads, 3)
+})
+
 test('a detached guest stream finishes on its own task and never fills a fresh draft', async t => {
   const wait = deferred()
   browser(t, () => wait.promise)
