@@ -317,6 +317,29 @@ def test_docker_studio_checks_each_sentence_and_semicolon_against_its_source(vau
     assert final["citation_check"]["coverage"] == 1 and not final["citation_check"]["warnings"]
 
 
+def test_inline_command_ellipsis_does_not_detach_the_citation():
+    from rag_evidence import evidence_report
+
+    answer = ("**辅助排查运行状态**：如需进一步判断容器是否正常，可结合 `sudo docker logs` 查看容器日志、"
+              "`docker exec ... nginx -t` 检查配置、`curl -i` 请求接口等命令[K2]。")
+    cards = [{"citation_id": "K2", "excerpt": "sudo docker logs 查看容器日志，docker exec 容器名 nginx -t 检查配置，curl -i 请求接口"}]
+    report, invalid = evidence_report(answer, cards, {"K2": 0})
+    assert not invalid and report["claim_count"] == 1
+    assert report["coverage"] == 1 and not report["warnings"]
+
+
+def test_inline_code_preserves_real_boundaries_numbers_and_missing_citations():
+    from rag_evidence import evidence_report
+
+    cards = [{"citation_id": "K1", "excerpt": "查看 docker ps，日志 docker logs --tail 50"}]
+    answer = "运行 `echo '[K1]'; docker ps`；查看 `docker ps`。[K1]"
+    report, invalid = evidence_report(answer, cards, {"K1": 0})
+    assert not invalid and report["claim_count"] == 2 and report["coverage"] == .5
+    assert "第 1 条陈述缺少引用" in report["warnings"][0] and "docker ps" in report["warnings"][0]
+    report, invalid = evidence_report("日志 `docker logs ... --tail 80`[K1]。", cards, {"K1": 0})
+    assert invalid and report["claim_count"] == 1 and "数值" in report["warnings"][0]
+
+
 def test_one_citation_pass_keeps_text_code_and_search_budget(vault, monkeypatch):
     note(vault, text=DOCKER_SOURCE)
     model, events = run(vault, monkeypatch, [search("Docker"), AIMessage(content=DOCKER_ANSWER),

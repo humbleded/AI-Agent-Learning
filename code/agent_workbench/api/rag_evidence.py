@@ -7,7 +7,8 @@ from telemetry import span
 
 
 CITATION_GROUP = re.compile(r"(?<![\[【［])\[(K[1-9][0-9]*(?:[ \t]*[,，、][ \t]*K[1-9][0-9]*)*)\](?![\]】］])")
-_BOUNDARY = re.compile(r"([。！？!?；;]|\.(?=\s|$|\[))")
+_BOUNDARY = re.compile(r"[。！？!?；;]|\.(?=\s|$|\[)")
+_INLINE_CODE = re.compile(r"(\x60+)([^\x60\n]*?)\1")
 _NUMBERS = re.compile(r"[-+]?\d+(?:\.\d+)*%?")
 _SECTION_NUMBER = re.compile(r"^(#{1,6}\s+|\*\*)\d+(?:\.(?!\d)|[、)])\s*")
 _OPTION = re.compile(r"(?<![A-Za-z0-9_-])--?[A-Za-z][A-Za-z0-9_-]*")
@@ -20,10 +21,20 @@ _ISSUES = {
 }
 
 
+def _sentence_parts(line):
+    # Mask only for boundary detection. Keep command text and numbers for verification.
+    masked = _INLINE_CODE.sub(lambda m: "x" * len(m[0]), line)
+    start = 0
+    for boundary in _BOUNDARY.finditer(masked):
+        yield line[start:boundary.start()]
+        start = boundary.end()
+    yield line[start:]
+
+
 def _statements(answer):
     # Move trailing markers onto the previous sentence before splitting, e.g. "端口 80。[K1][K2]".
     prose = re.sub(r"(?ms)^ {0,3}(\x60{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*(?=\n|$)|\Z)", "", answer)
-    prose = re.sub(r"(\x60+)([^\x60\n]*?)\1", lambda m: CITATION_GROUP.sub("", m[2]), prose)
+    prose = _INLINE_CODE.sub(lambda m: CITATION_GROUP.sub("", m[0]), prose)
     for line in prose.splitlines():
         line = re.sub(r"^\s*(?:[-*+]\s+|\d+(?:\.(?!\d)|[)、])\s*)", "", line.strip())
         # A section ordinal in "### 1. 查看容器" is not a numeric claim.
@@ -34,8 +45,8 @@ def _statements(answer):
             if line.startswith("#") or re.fullmatch(r"\*\*[^*]+\*\*", line) or re.search(r"(如下[。:：]?|[:：])$", line):
                 continue
         line = re.sub(r"([。！？!?；;.])((?:[ \t]*\[K[\dK,，、 \t]+\])+)", r"\2\1", line)
-        for part in _BOUNDARY.split(line):
-            text = CITATION_GROUP.sub("", part).strip()
+        for part in _sentence_parts(line):
+            text = _INLINE_CODE.sub(r"\2", CITATION_GROUP.sub("", part)).strip()
             if re.search(r"\w", text):
                 yield text, {key for group in CITATION_GROUP.findall(part) for key in re.findall(r"K\d+", group)}
 
