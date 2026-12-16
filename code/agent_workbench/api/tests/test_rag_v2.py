@@ -104,6 +104,76 @@ def test_chat_rerank_preserves_ranked_prefix_and_rejects_invalid_indices(monkeyp
         assert reranker.rank("query", ["a", "b", "c"]) == expected
 
 
+def _chat_reply(content, finish="stop"):
+    return {"choices": [{"finish_reason": finish, "message": {"content": content}}]}
+
+
+def _chat_store(store, monkeypatch, replies):
+    monkeypatch.setenv("WORKBENCH_RERANK_PROTOCOL", "chat")
+    store.reranker = rag_providers.OnlineRerank("RERANK", "fixture", key="fixture")
+    store.reranker.post = Mock(side_effect=replies)
+    for i in range(3):
+        store.put_text("red", str(i), "Docker", f"docker ps 容器运行状态 {i}")
+    return store.reranker.post
+
+
+@pytest.mark.parametrize("bad", [_chat_reply('{"indices":[2,', "length"),
+                                  _chat_reply('{"indices":[0]}', "length"), _chat_reply("   ")])
+def test_chat_rerank_recovers_once_with_numbered_passages_and_no_cached_fallback(store, monkeypatch, bad):
+    import json
+    import telemetry
+
+    post = _chat_store(store, monkeypatch, [bad, _chat_reply('{"indices":[2,1,0]}')])
+    trace = {"spans": []}
+    token = telemetry._active.set(trace)
+    try:
+        result = store.retrieve("red", "docker ps 命令查看容器", "hybrid", debug=True)
+    finally:
+        telemetry._active.reset(token)
+    assert post.call_count == 2 and not result["rerank_degraded"] and result["rerank_reason"] is None
+    assert [r["chunk_id"] for r in result["reranked"]] == [r["chunk_id"] for r in reversed(result["fusion"])]
+    first, retry = [call.args[1] for call in post.call_args_list]
+    assert first["messages"][0] != retry["messages"][0]
+    for body in (first, retry):
+        assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"}.intersection(body)
+        assert '{"indices":' in body["messages"][0]["content"]
+        assert json.loads(body["messages"][1]["content"])["passages"] == [
+            {"index": i, "text": r["excerpt"]} for i, r in enumerate(result["fusion"])]
+    assert [s["name"] for s in trace["spans"]].count("rag.rerank_retry") == 1
+    assert not trace.get("degraded")
+
+
+@pytest.mark.parametrize(("bad", "reason"), [
+    (_chat_reply('{"indices":[2,', "length"), "reranker_truncated"),
+    (_chat_reply("  "), "reranker_empty"),
+    (_chat_reply('{"indices":[1,1]}'), "reranker_index_invalid"),
+])
+def test_failed_rerank_retry_keeps_fusion_and_is_never_cached(store, monkeypatch, bad, reason):
+    post = _chat_store(store, monkeypatch, [_chat_reply("", "length"), bad, _chat_reply('{"indices":[2,0,1]}')])
+    failed = store.retrieve("red", "docker ps")
+    assert post.call_count == 2 and failed["rerank_degraded"] and failed["rerank_reason"] == reason
+    recovered = store.retrieve("red", "docker ps")
+    assert post.call_count == 3 and not recovered["rerank_degraded"]
+    assert recovered["sources"][0] == failed["sources"][2]
+
+
+def test_rerank_retry_rechecks_visibility_before_sending_any_passage_again(store, monkeypatch):
+    def revoke(*args):
+        assert store.delete("red", "0")
+        return _chat_reply("", "length")
+
+    post = _chat_store(store, monkeypatch, revoke)
+    result = store.retrieve("red", "docker ps")
+    assert post.call_count == 1 and result["rerank_degraded"] and len(result["sources"]) == 2
+    assert all("运行状态 0" not in r["excerpt"] for r in result["sources"])
+
+
+def test_chat_rerank_filtered_response_is_not_retried_or_accepted(store, monkeypatch):
+    post = _chat_store(store, monkeypatch, [_chat_reply('{"indices":[1,2,0]}', "content_filter")])
+    result = store.retrieve("red", "docker ps")
+    assert post.call_count == 1 and result["rerank_reason"] == "reranker_response_invalid"
+
+
 def test_migration_round_trip(monkeypatch, tmp_path):
     url = "sqlite:///" + (tmp_path / "migration.db").as_posix()
     monkeypatch.setenv("WORKBENCH_DATABASE_URL", url)
@@ -238,7 +308,7 @@ def test_invalid_online_rerank_keeps_tenant_fusion_order_and_trace(store, monkey
     finally:
         telemetry._active.reset(token)
     sent = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])["passages"]
-    assert [row["excerpt"] for row in found] == sent
+    assert [{"index": i, "text": row["excerpt"]} for i, row in enumerate(found)] == sent
     assert {row["source_id"] for row in found} == set(red)
     fallback = next(s for s in trace["spans"] if s["name"] == "rag.rerank_fallback")
     assert fallback["code"] == reason

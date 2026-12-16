@@ -553,7 +553,10 @@ class RagStore:
             valid = live.current(docs[key] for key in ranking)
             ranking = [key for key in ranking if key in valid]
         if mode == "hybrid" and ranking:
-            indices, reason = rerank_candidates(self.reranker, query, [docs[key]["excerpt"] for key in ranking])
+            def still_visible():
+                return live.current(docs[key] for key in ranking) == set(ranking)
+            indices, reason = rerank_candidates(self.reranker, query, [docs[key]["excerpt"] for key in ranking],
+                                                can_retry=still_visible)
             if reason:
                 output.update(rerank_degraded=True, rerank_reason=reason)
             ranking = [ranking[i] for i in indices]
