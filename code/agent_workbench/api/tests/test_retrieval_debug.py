@@ -267,6 +267,35 @@ def use_test_model(core, monkeypatch):
 
 
 @pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
+@pytest.mark.parametrize("timing", ["bind", "invoke"])
+def test_citation_repair_rechecks_source_before_call_and_on_delivery(monkeypatch, revoke_document, timing):
+    core = main.knowledge_core()
+    model = use_test_model(core, monkeypatch)
+
+    def bind(*args, **kwargs):
+        if timing == "bind" and model.invoke.call_count == 2:
+            revoke_document()
+        return model
+
+    def invoke(messages):
+        if model.invoke.call_count == 1:
+            return model_search("portfixture")
+        if model.invoke.call_count == 2:
+            return AIMessage(content="工单服务默认端口为 8000。标识 portfixture[K1]。")
+        revoke_document()
+        return AIMessage(content="工单服务默认端口为 8000[K1]。标识 portfixture[K1]。")
+
+    model.bind_tools.side_effect = bind
+    model.invoke.side_effect = invoke
+    events = list(core.stream_knowledge("portfixture", tenant=TENANT, mode="bm25"))
+    assert events[-1]["event"] == "final"
+    final = events[-1]["data"]
+    revoke_document.assert_called_once()
+    assert final["model_calls"] == model.invoke.call_count == (2 if timing == "bind" else 3)
+    assert_revoked_final(final)
+
+
+@pytest.mark.parametrize("revoke_document", ["delete", "replace"], indirect=True)
 @pytest.mark.parametrize("provider", ["local", "model"])
 def test_source_revoked_between_retrieval_and_final_events(monkeypatch, revoke_document, provider):
     core = main.knowledge_core()

@@ -264,6 +264,129 @@ def test_combined_citations_refer_to_both_retrieved_sources(vault, monkeypatch):
     assert "K1" in result["answer"] and "K2" in result["answer"]
 
 
+DOCKER_SOURCE = "查看 Docker 容器运行状态使用 docker ps。该命令列出运行中的容器。docker ps -a 也列出已退出的容器。"
+DOCKER_ANSWER = (
+    "查看 Docker 容器运行状态，主要用 `docker ps` 系列命令。\n\n"
+    "### 1. 查看正在运行的容器\n```bash\nsudo docker ps\n```\n"
+    "该命令列出运行中的容器。`docker ps -a` 也列出已退出的容器[K1]。"
+)
+DOCKER_CITED = DOCKER_ANSWER.replace("系列命令。", "系列命令[K1]。").replace("运行中的容器。", "运行中的容器[K1]。")
+
+
+def test_docker_studio_checks_each_sentence_and_semicolon_against_its_source(vault, monkeypatch):
+    from rag_evidence import evidence_report
+
+    answer = """查看 Docker 容器运行状态的常用命令如下：
+
+### 基础命令
+- **`sudo docker ps`**：列出当前正在运行的容器，输出包含 CONTAINER ID、IMAGE、PORTS、NAMES 等列，可据此查看容器名字和映射端口[K1]。
+- **`sudo docker ps -a`**：连已退出的容器一起列出。当容器从 `docker ps` 里消失时，用 `-a` 查看；看最后一列 NAMES 找名字，再看 STATUS 是 Up（运行中）还是 Exited（已退出）[K2]。
+
+### 进一步查看详情
+- **`sudo docker logs --tail 50 容器名`**：查看容器最近 50 行日志；想在刷新网页时实时查看新日志，可在 `logs` 后加 `-f`，按 Ctrl+C 只退出日志查看[K2]。
+- **`sudo docker exec 容器名 nginx -t`**：让容器检查自身配置（如 Nginx 配置），显示 syntax is ok 和 test is successful 表示通过[K2]。
+- **带过滤条件查看**，例如查看含停止状态、名字匹配的容器：
+  `sudo docker ps -a --filter 'name=^/workbench-lb-api2$' --format '{{.Names}} {{.Status}}'`[K4]。
+
+常见的排查思路是：先 `docker ps` 看哪些容器在跑、入口在哪，容器不在运行列表时用 `docker ps -a` 连已退出的一起看[K3]；确认容器状态后再用 `docker logs` 和 `curl` 等命令定位问题。"""
+    excerpts = [
+        "sudo docker ps 列出正在运行的容器，查看 CONTAINER ID、IMAGE、PORTS、NAMES 等列。",
+        "sudo docker ps -a 连已退出的容器一起列出。当容器从 docker ps 里消失时，用 -a 查看。"
+        "看最后一列 NAMES 找名字，再看 STATUS 是 Up 还是 Exited。sudo docker logs --tail 50 容器名 查看容器最近 50 行日志。"
+        "在 logs 后加 -f 实时查看新日志，按 Ctrl+C 退出日志查看。sudo docker exec 容器名 nginx -t 检查 Nginx 配置，显示 syntax is ok 和 test is successful。",
+        "docker ps 看哪些容器在跑，docker ps -a 连已退出的一起看。用 docker logs 和 curl 等命令定位问题。",
+        "sudo docker ps -a --filter 'name=^/workbench-lb-api2$' --format '{{.Names}} {{.Status}}'",
+    ]
+    cards = [{"citation_id": f"K{i}", "excerpt": body} for i, body in enumerate(excerpts, 1)]
+    offsets = {card["citation_id"]: 0 for card in cards}
+    report, invalid = evidence_report(answer, cards, offsets)
+    assert not invalid and report["claim_count"] == 10 and report["coverage"] == .6
+    assert [w.split()[1] for w in report["warnings"]] == ["2", "3", "5", "10"]
+    revised = (answer.replace("一起列出。", "一起列出[K2]。").replace("查看；", "查看[K2]；")
+               .replace("行日志；", "行日志[K2]；").replace("命令定位问题。", "命令定位问题[K3]。"))
+    for card in cards:
+        src = note(vault, "02-Concepts/" + card["citation_id"] + ".md", card["excerpt"])
+        card["source_id"] = knowledge.source_id(src)
+    monkeypatch.setattr(knowledge, "search_excerpts", lambda *_: [
+        {**card, "chunk_id": card["citation_id"]} for card in cards])
+    model, events = run(vault, monkeypatch, [search("Docker"), AIMessage(content=answer),
+                                             AIMessage(content=revised)], "如何查看 Docker 容器的运行状态？")
+    final = events[-1]["data"]
+    assert len(model.calls) == 3 and final["answer"] == revised
+    assert final["citation_check"]["claim_count"] == 10
+    assert final["citation_check"]["coverage"] == 1 and not final["citation_check"]["warnings"]
+
+
+def test_one_citation_pass_keeps_text_code_and_search_budget(vault, monkeypatch):
+    note(vault, text=DOCKER_SOURCE)
+    model, events = run(vault, monkeypatch, [search("Docker"), AIMessage(content=DOCKER_ANSWER),
+                                             AIMessage(content=DOCKER_CITED)], "如何查看 Docker 容器的运行状态？")
+    result = events[-1]["data"]
+    assert result["answer"] == DOCKER_CITED
+    assert model.choices == ["search_knowledge", "auto", "none"]
+    assert result["model_calls"] == 3 and result["search_count"] == 1
+    assert result["citation_check"]["claim_count"] == 3
+    assert result["citation_check"]["coverage"] == 1
+    assert not result["citation_check"]["warnings"]
+
+
+@pytest.mark.parametrize("retry", [
+    AIMessage(content=DOCKER_CITED.replace("sudo docker ps", "sudo docker ps -a")),
+    AIMessage(content=DOCKER_CITED.replace("主要用", "不能用")),
+    AIMessage(content=DOCKER_CITED.replace("[K1]", "[K8]", 1)),
+    AIMessage(content=DOCKER_CITED.replace("已退出的容器[K1]", "已退出的容器")),
+    AIMessage(content=DOCKER_CITED, response_metadata={"finish_reason": "length"}),
+    search("Docker", call_id="repair"),
+    TimeoutError("private provider error"),
+])
+def test_failed_citation_pass_keeps_original_and_actionable_warning(vault, monkeypatch, retry):
+    note(vault, text=DOCKER_SOURCE)
+    model, events = run(vault, monkeypatch, [search("Docker"), AIMessage(content=DOCKER_ANSWER), retry])
+    result = events[-1]["data"]
+    assert result["answer"] == DOCKER_ANSWER and not result["refused"]
+    assert len(model.calls) == result["model_calls"] == 3 and result["search_count"] == 1
+    report = result["citation_check"]
+    assert report["claim_count"] == 3 and report["unsupported_count"] == 2
+    assert "查看 Docker 容器运行状态" in report["warnings"][0]
+    assert "该命令列出运行中的容器" in report["warnings"][1]
+    assert "private provider error" not in str(events)
+
+
+def test_no_extra_call_after_two_model_search_turns(vault, monkeypatch):
+    note(vault, text=DOCKER_SOURCE)
+    model, events = run(vault, monkeypatch, [search("Docker"), search("容器", call_id="second"),
+                                             AIMessage(content=DOCKER_ANSWER)])
+    assert len(model.calls) == 3
+    assert events[-1]["data"]["citation_check"]["unsupported_count"] == 2
+
+
+@pytest.mark.parametrize("gap", ["端口是 9999。", "北京今天下雪。"])
+def test_no_auto_citation_when_numbers_or_content_unsupported(vault, monkeypatch, gap):
+    note(vault, text="服务端口是 8000。")
+    answer = "服务端口是 8000[K1]。" + gap
+    model, events = run(vault, monkeypatch, [search("端口"), AIMessage(content=answer)])
+    result = events[-1]["data"]
+    assert len(model.calls) == 2 and result["answer"] == answer
+    assert result["citation_check"]["unsupported_count"] == 1
+
+
+def test_citation_pass_cannot_attribute_new_command_flag_to_basic_command(vault, monkeypatch):
+    note(vault, text="使用 docker ps 查看 Docker 容器运行状态。")
+    answer = "使用 docker ps 查看 Docker 容器运行状态[K1]。使用 docker ps -a 查看 Docker 容器运行状态。"
+    model, events = run(vault, monkeypatch, [search("Docker"), AIMessage(content=answer)])
+    result = events[-1]["data"]
+    assert len(model.calls) == 2 and result["answer"] == answer
+    assert "docker ps -a" in result["citation_check"]["warnings"][0]
+
+
+def test_refused_claim_not_disclosed_in_warnings(vault, monkeypatch):
+    note(vault, text="服务端口是 8000。")
+    model, events = run(vault, monkeypatch, [search("端口"), AIMessage(content="服务端口是 9999[K1]。服务端口是 8000。")])
+    result = events[-1]["data"]
+    assert len(model.calls) == 2 and result["refused"]
+    assert "9999" not in str(result)
+
+
 def test_technical_brackets_and_fenced_code_preserve_cited_answer(vault, monkeypatch):
     note(vault, text="# Agent\n工具参数写作 tools=[...]。示例中 [Thought] 表示思考步骤。")
     answer = (
